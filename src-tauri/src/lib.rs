@@ -1,251 +1,219 @@
-//! Papr — a local-first RSS reader. Tauri application entry point: opens the
-//! database, wires shared state, installs the macOS tray, and starts the
+//! Papr — a local-first RSS reader built on cr24.
+//!
+//! Opens the SQLite database, paints the initial themed window backing before
+//! the first frame, installs the native menu bar and tray, and starts the
 //! background refresh scheduler.
 
-// The data layer, ingestion building blocks, sanitization and OPML now live in
-// `papr-core` (shared with the agent CLI). Re-export them under their original
-// crate paths so the rest of the app keeps referring to `crate::db`,
-// `crate::ingestion`, etc. unchanged.
 pub use papr_core::{ai, db, error, extraction, ingestion, models, opml, sanitize, sync};
 
-mod backing;
 mod commands;
 mod notify;
 mod page_view;
-// The tauri-coupled refresh scheduler (progress channels, AppHandle) — built on
-// top of `papr_core::ingestion`. Was `ingestion::scheduler` before the split.
 mod scheduler;
 mod state;
 mod translate;
 mod tray;
 
+use cr24::dialog::{MessageButtons, MessageDialog, MessageLevel};
+use cr24::menu::{Menu, MenuEvent, PredefinedMenuItem, Submenu};
+use cr24::{App, AppHandle, ColorScheme, WindowConfig, WindowStatePlugin};
 use ingestion::discovery::{self, DeepLink};
 use state::AppState;
 use std::fs;
-use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use std::sync::{Arc, OnceLock};
 
-/// Handle every URL delivered through the `papr://` deep-link scheme. A
-/// `papr://subscribe?url=…` link focuses the main window and emits a
-/// `deep-link-subscribe` event the frontend listens for to open the
-/// Add-feed dialog prefilled with the feed URL. Unrecognised links are
-/// ignored. Pure parsing lives in [`discovery::parse_deep_link`].
-///
-/// A cold-start link is delivered to this handler from inside `setup()` —
-/// *before* the webview has loaded and registered its `deep-link-subscribe`
-/// listener — so a bare `emit` would be dropped on the floor and the Add-feed
-/// dialog would never open. The URL is therefore also buffered in `AppState`;
-/// the frontend drains that buffer once on mount, which catches the cold-start
-/// case. A live link, arriving after the listener exists, is delivered by the
-/// `emit`; its buffered copy is simply never drained (the mount has long
-/// passed) and is discarded with the process.
-fn handle_deep_links(app: &tauri::AppHandle, urls: &[String]) {
+const APP_ID: &str = "com.thomas.papr";
+const READ_POOL_SIZE: usize = 4;
+
+static ASSETS: cr24::EmbeddedAssets = cr24::embed_assets!("../dist");
+
+/// Handle every URL delivered through the `papr://` deep-link scheme.
+fn handle_deep_links(app: &AppHandle, urls: &[String]) {
     for raw in urls {
         if let Some(DeepLink::Subscribe { url }) = discovery::parse_deep_link(raw) {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+            if let Some(window) = app.window("main") {
+                window.show();
+                window.unminimize();
+                window.focus();
             }
-            app.state::<AppState>().set_pending_deep_link(url.clone());
-            let _ = app.emit("deep-link-subscribe", url);
+            if let Ok(state) = app.state::<AppState>() {
+                state.set_pending_deep_link(url.clone());
+            }
+            let _ = app.emit_all("deep-link-subscribe", &url);
         }
     }
 }
 
-/// Number of read-only connections in the UI query pool.
-const READ_POOL_SIZE: usize = 4;
+/// Build the standard native application menu bar (so Cmd+C/V/A/Z/Q/H/M work).
+fn build_app_menu() -> Menu {
+    let menu = Menu::new();
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ));
-
-    // Desktop-only in-app update: the updater plugin pulls signed bundles from
-    // the GitHub release feed; the process plugin performs the relaunch.
-    #[cfg(desktop)]
+    #[cfg(target_os = "macos")]
     {
-        builder = builder
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .plugin(tauri_plugin_process::init());
+        let app_sub = Submenu::new("Papr", true);
+        let _ = app_sub.append(&PredefinedMenuItem::about(Some("About Papr"), None));
+        let _ = app_sub.append(&PredefinedMenuItem::separator());
+        let _ = app_sub.append(&PredefinedMenuItem::hide(None));
+        let _ = app_sub.append(&PredefinedMenuItem::hide_others(None));
+        let _ = app_sub.append(&PredefinedMenuItem::show_all(None));
+        let _ = app_sub.append(&PredefinedMenuItem::separator());
+        let _ = app_sub.append(&PredefinedMenuItem::quit(Some("Quit Papr")));
+        let _ = menu.append(&app_sub);
     }
 
-    builder
-        .setup(|app| {
-            // ── Database ──────────────────────────────────────────────
-            let opened = (|| -> Result<_, Box<dyn std::error::Error>> {
-                let data_dir = app.path().app_data_dir()?;
-                fs::create_dir_all(&data_dir)?;
-                let db_path = data_dir.join("papr.db");
-                let conn = db::open(&db_path)?;
-                let readers = (0..READ_POOL_SIZE)
-                    .map(|_| db::open_reader(&db_path))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((conn, readers, db_path))
-            })();
-            let (conn, readers, db_path) = match opened {
-                Ok(connections) => connections,
-                Err(error) => {
-                    let handle = app.handle().clone();
-                    let mut dialog = app.dialog()
-                        .message(format!("Papr could not open its database. Your data has not been reset. If you used a newer build, install a compatible version.\n\n{error}"))
-                        .title("Papr — Unable to start")
-                        .kind(MessageDialogKind::Error);
-                    #[cfg(desktop)]
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        dialog = dialog.parent(&window);
-                    }
-                    dialog.show(move |_| handle.exit(1));
-                    return Ok(());
-                }
-            };
-            // The HTTP client honours the persisted proxy / timeout settings.
-            let http = ingestion::fetch::build_client_from_settings(&conn);
-            // Snapshot the state the tray menu needs (read before the
-            // connection moves behind the async mutex).
-            let lang = db::get_setting(&conn, "language")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let unread = db::count_unread(&conn).unwrap_or(0);
-            let latest_fetch = db::latest_fetch(&conn).ok().flatten();
-            // The persisted appearance (palette + mode), mirrored from the
-            // frontend store. Used just below to paint the native window in the
-            // matching colour before the webview's first frame. `theme` is the
-            // legacy pre-6-theme key, kept for installs that predate the split.
-            let palette = db::get_setting(&conn, "palette").ok().flatten();
-            let mode = db::get_setting(&conn, "mode").ok().flatten();
-            let theme = db::get_setting(&conn, "theme").ok().flatten();
-            let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
+    let edit_sub = Submenu::new("Edit", true);
+    let _ = edit_sub.append(&PredefinedMenuItem::undo(None));
+    let _ = edit_sub.append(&PredefinedMenuItem::redo(None));
+    let _ = edit_sub.append(&PredefinedMenuItem::separator());
+    let _ = edit_sub.append(&PredefinedMenuItem::cut(None));
+    let _ = edit_sub.append(&PredefinedMenuItem::copy(None));
+    let _ = edit_sub.append(&PredefinedMenuItem::paste(None));
+    let _ = edit_sub.append(&PredefinedMenuItem::select_all(None));
+    let _ = menu.append(&edit_sub);
 
-            app.manage(AppState::new(conn, readers, http));
+    let win_sub = Submenu::new("Window", true);
+    let _ = win_sub.append(&PredefinedMenuItem::minimize(None));
+    let _ = win_sub.append(&PredefinedMenuItem::close_window(None));
+    let _ = menu.append(&win_sub);
 
-            // ── papr:// deep links (feature F6) ───────────────────────
-            // Registered after `app.manage` so the handler can always reach
-            // `AppState` to buffer a cold-start link. Links opened while the
-            // app is already running arrive here directly; a cold-start link
-            // is delivered the same way once the event loop starts.
-            {
-                use tauri_plugin_deep_link::DeepLinkExt;
-                let handle = app.handle().clone();
-                app.deep_link().on_open_url(move |event| {
-                    let urls: Vec<String> =
-                        event.urls().iter().map(|u| u.to_string()).collect();
-                    handle_deep_links(&handle, &urls);
-                });
-                // On Linux/Windows dev builds, register the scheme at runtime
-                // so `papr://` resolves without a full bundle install.
-                #[cfg(any(windows, target_os = "linux"))]
-                {
-                    let _ = app.deep_link().register("papr");
-                }
+    menu
+}
+
+/// Compute the initial `(r, g, b)` backing color and Blink `ColorScheme` from
+/// the persisted settings so the window paints in the matching theme before
+/// the webview's first frame.
+fn resolve_initial_appearance(
+    palette: Option<&str>,
+    mode: Option<&str>,
+    theme: Option<&str>,
+    dark_shade: Option<&str>,
+) -> ((u8, u8, u8), ColorScheme) {
+    let scheme = match mode {
+        Some("dark") => ColorScheme::Dark,
+        Some("light") => ColorScheme::Light,
+        _ => match theme {
+            Some("dark") => ColorScheme::Dark,
+            Some("light") => ColorScheme::Light,
+            _ => ColorScheme::System,
+        },
+    };
+    let is_dark = match scheme {
+        ColorScheme::Dark => true,
+        ColorScheme::Light => false,
+        ColorScheme::System => cr24::engine::platform::is_dark_mode(),
+    };
+    let pal = palette.unwrap_or("paper");
+    let rgb = match (pal, is_dark) {
+        ("frost", false) => (0xFF, 0xFF, 0xFF),
+        ("frost", true) => (0x1D, 0x1F, 0x23),
+        ("contrast", false) => (0xFF, 0xFF, 0xFF),
+        ("contrast", true) => (0x00, 0x00, 0x00),
+        (_, true) => match dark_shade {
+            Some("dimmer") => (0x1C, 0x17, 0x15),
+            Some("black") => (0x15, 0x10, 0x0F),
+            _ => (0x1D, 0x1E, 0x1F),
+        },
+        (_, false) => (0xFB, 0xF9, 0xF3),
+    };
+    (rgb, scheme)
+}
+
+pub fn run() {
+    // ── Database & data directory ────────────────────────────────────
+    let data_dir = cr24::paths::data_dir(APP_ID).unwrap_or_else(|| {
+        std::env::temp_dir().join(APP_ID)
+    });
+    let opened = (|| -> Result<_, Box<dyn std::error::Error>> {
+        fs::create_dir_all(&data_dir)?;
+        let db_path = data_dir.join("papr.db");
+        let conn = db::open(&db_path)?;
+        let readers = (0..READ_POOL_SIZE)
+            .map(|_| db::open_reader(&db_path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((conn, readers, db_path))
+    })();
+
+    let (conn, readers, db_path) = match opened {
+        Ok(connections) => connections,
+        Err(error) => {
+            MessageDialog::new()
+                .set_level(MessageLevel::Error)
+                .set_title("Papr — Unable to start")
+                .set_description(format!(
+                    "Papr could not open its database. Your data has not been reset. If you used a newer build, install a compatible version.\n\n{error}"
+                ))
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            std::process::exit(1);
+        }
+    };
+
+    let http = ingestion::fetch::build_client_from_settings(&conn);
+    let lang = db::get_setting(&conn, "language")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let unread = db::count_unread(&conn).unwrap_or(0);
+    let latest_fetch = db::latest_fetch(&conn).ok().flatten();
+    let palette = db::get_setting(&conn, "palette").ok().flatten();
+    let mode = db::get_setting(&conn, "mode").ok().flatten();
+    let theme = db::get_setting(&conn, "theme").ok().flatten();
+    let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
+
+    let ((bg_r, bg_g, bg_b), initial_scheme) = resolve_initial_appearance(
+        palette.as_deref(),
+        mode.as_deref(),
+        theme.as_deref(),
+        dark_shade.as_deref(),
+    );
+
+    let app_state = AppState::new(conn, readers, http);
+    let handle_slot: Arc<OnceLock<AppHandle>> = Arc::new(OnceLock::new());
+    let close_handle_slot = handle_slot.clone();
+
+    let main_window = WindowConfig::new("main")
+        .title("Papr")
+        .size(1280, 820)
+        .min_size(920, 560)
+        .center(true)
+        .titlebar_overlay(true)
+        .traffic_light_position(13, 19)
+        .background_color(bg_r, bg_g, bg_b)
+        .color_scheme(initial_scheme);
+
+    let mut builder = App::builder()
+        .identifier(APP_ID)
+        .assets(ASSETS)
+        .user_data_dir(data_dir.join("webdata"))
+        .state(app_state)
+        .menu(build_app_menu())
+        .tray(move || tray::create_icon(&lang, unread, latest_fetch.as_deref()))
+        .exit_on_all_windows_closed(false)
+        .on_open_urls(|app, urls| handle_deep_links(&app, &urls))
+        .on_reopen(|app| {
+            if let Some(w) = app.window("main") {
+                w.show();
+                w.unminimize();
+                w.focus();
             }
-
-            // ── Themed native backing (kills the macOS resize flash) ──
-            // `tauri.conf.json` hardcodes a light window background and wry
-            // leaves the WKWebView painting an opaque white backing (it only
-            // disables that under its `transparent` feature, which we don't
-            // build). So between window creation and the webview's first paint —
-            // and in the strip a live resize exposes — a dark-theme user sees a
-            // white flash. `backing::apply` repaints every native surface that
-            // can show through (drawsBackground / underPageBackgroundColor /
-            // NSWindow). Done here before the first frame; the frontend
-            // re-asserts it on every theme change. See backing.rs / tauri#14288.
-            {
-                // Effective mode: explicit `mode`, else the legacy `theme` key
-                // ("dark" → dark) for installs that predate the palette/mode
-                // split, else — for a fresh install that hasn't mirrored any
-                // preference yet — follow the OS scheme, so a dark-OS first
-                // launch (default "system" mode) doesn't flash a light window.
-                let is_dark = match mode.as_deref() {
-                    Some("dark") => true,
-                    Some("light") => false,
-                    _ => match theme.as_deref() {
-                        Some("dark") => true,
-                        Some("light") => false,
-                        _ => app
-                            .get_webview_window("main")
-                            .map(|w| matches!(w.theme(), Ok(tauri::Theme::Dark)))
-                            .unwrap_or(false),
-                    },
-                };
-                let pal = palette.as_deref().unwrap_or("paper");
-                // Each colour matches that theme's `--reader` in styles.css and
-                // the frontend's BACKING map (App.tsx). Keep them in sync so the
-                // cold-start frame matches before the frontend re-asserts
-                // `set_native_backing`.
-                let (r, g, b) = match (pal, is_dark) {
-                    ("frost", false) => (0xFF, 0xFF, 0xFF),
-                    ("frost", true) => (0x1D, 0x1F, 0x23),
-                    ("contrast", false) => (0xFF, 0xFF, 0xFF),
-                    ("contrast", true) => (0x00, 0x00, 0x00),
-                    // Paper — dark honours the legacy dark-shade key.
-                    (_, true) => match dark_shade.as_deref() {
-                        Some("dimmer") => (0x1C, 0x17, 0x15),
-                        Some("black") => (0x15, 0x10, 0x0F),
-                        _ => (0x1D, 0x1E, 0x1F),
-                    },
-                    (_, false) => (0xFB, 0xF9, 0xF3),
-                };
-                if let Some(win) = app.get_webview_window("main") {
-                    backing::apply(&win, r, g, b);
-                }
-            }
-
-            // ── Menu-bar tray (keeps the app resident for refreshes) ──
-            tray::build(app.handle(), &lang, unread, latest_fetch.as_deref())?;
-
-            // ── Background refresh scheduler ──────────────────────────
-            scheduler::spawn_scheduler(app.handle().clone());
-
-            // Reflect the current unread count on the Dock badge at launch.
-            let badge_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                notify::update_badge(&badge_handle).await;
-            });
-
-            // ── One-time card-thumbnail backfill ──────────────────────
-            // Articles ingested before the body-image fallback have no
-            // thumbnail even when their HTML embeds one. Adopt that first
-            // image once, for existing rows. The HTML parse is heavy, so it
-            // runs on a blocking thread against a throwaway reader; only the
-            // quick UPDATE batch takes the writer lock.
-            let bf_handle = app.handle().clone();
-            let bf_db_path = db_path.clone();
-            tauri::async_runtime::spawn(async move {
-                let updates = tauri::async_runtime::spawn_blocking(move || {
-                    let conn = db::open_reader(&bf_db_path).ok()?;
-                    if db::get_setting(&conn, "card_image_backfill_v2")
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        return None;
-                    }
-                    Some(db::card_image_backfill_scan(&conn).unwrap_or_default())
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(updates) = updates else { return };
-                let state = bf_handle.state::<AppState>();
-                let conn = state.db.lock().await;
-                let _ = db::apply_card_images(&conn, &updates);
-                let _ = db::set_setting(&conn, "card_image_backfill_v2", "1");
-            });
-            Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .on_close_requested(move |label| {
+            #[cfg(target_os = "macos")]
+            if label == "main" {
+                if let Some(app) = close_handle_slot.get() {
+                    if let Some(w) = app.window("main") {
+                        w.hide();
+                        return false;
+                    }
+                }
+            }
+            let _ = label;
+            true
+        })
+        .commands(cr24::commands![
+            commands::app_version,
+            commands::autostart_is_enabled,
+            commands::autostart_set_enabled,
             commands::list_folders,
             commands::create_folder,
             commands::rename_folder,
@@ -294,7 +262,6 @@ pub fn run() {
             commands::freshrss_status,
             commands::freshrss_sync,
             commands::refresh_tray,
-            commands::set_native_backing,
             commands::take_pending_deep_link,
             commands::list_tags,
             commands::create_tag,
@@ -323,6 +290,58 @@ pub fn run() {
             page_view::set_page_view_visible,
             page_view::close_page_view,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Papr");
+        .window(main_window)
+        .plugin(WindowStatePlugin::for_identifier(APP_ID))
+        .setup(move |app| {
+            let _ = handle_slot.set(app.clone());
+
+            // Wire native tray menu clicks.
+            let menu_handle = app.clone();
+            MenuEvent::set_event_handler(Some(move |event| {
+                tray::handle_event(&menu_handle, event);
+            }));
+
+            // Start the background refresh scheduler.
+            scheduler::spawn_scheduler(app.clone());
+
+            // Reflect the current unread count on the Dock badge at launch.
+            let badge_handle = app.clone();
+            app.spawn(async move {
+                notify::update_badge(&badge_handle).await;
+            });
+
+            // One-time card-thumbnail backfill.
+            let bf_handle = app.clone();
+            let bf_db_path = db_path.clone();
+            app.spawn(async move {
+                let updates = tokio::task::spawn_blocking(move || {
+                    let conn = db::open_reader(&bf_db_path).ok()?;
+                    if db::get_setting(&conn, "card_image_backfill_v2")
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    Some(db::card_image_backfill_scan(&conn).unwrap_or_default())
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(updates) = updates else { return };
+                if let Ok(state) = bf_handle.state::<AppState>() {
+                    let conn = state.db.lock().await;
+                    let _ = db::apply_card_images(&conn, &updates);
+                    let _ = db::set_setting(&conn, "card_image_backfill_v2", "1");
+                }
+            });
+        });
+
+    if let Ok(port_str) = std::env::var("CR24_DEVTOOLS_PORT") {
+        if let Ok(port) = port_str.parse::<u16>() {
+            builder = builder.devtools_port(port);
+        }
+    }
+
+    builder.run().expect("error while running Papr");
 }

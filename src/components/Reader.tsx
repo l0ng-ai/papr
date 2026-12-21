@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { shell } from "@cr24/api";
 import * as api from "../api";
 import { LANGUAGES } from "../i18n";
 import { useUi, PANEL_BOUNDS } from "../store";
@@ -170,7 +170,7 @@ function makeLinkClickHandler(sourceUrl: string | null) {
       return;
     }
 
-    openUrl(link.href).catch(() => {});
+    shell.open(link.href).catch(() => {});
   };
 }
 
@@ -741,7 +741,7 @@ export default function Reader({ onToast }: Props) {
     };
     return (
       <div className="reader" role="main">
-        {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
+        {isMac && <div className="reader-toolbar" data-drag-region="" />}
         <div className="empty" style={{ flex: 1 }}>
           <div className="glyph">
             <Icon name="rss" size={22} />
@@ -762,7 +762,7 @@ export default function Reader({ onToast }: Props) {
   if (!a) {
     return (
       <div className="reader" role="main">
-        {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
+        {isMac && <div className="reader-toolbar" data-drag-region="" />}
         {article.isError ? (
           <div className="empty" style={{ flex: 1 }}>
             <div className="glyph">
@@ -823,7 +823,7 @@ export default function Reader({ onToast }: Props) {
     <div className="reader" role="main">
       <div
         className={`reader-toolbar ${scrolled ? "scrolled" : ""}`}
-        {...(isMac && { "data-tauri-drag-region": true })}
+        {...(isMac && { "data-drag-region": true })}
       >
         <button
           className={`tb-btn ${a.isStarred ? "on" : ""}`}
@@ -921,7 +921,7 @@ export default function Reader({ onToast }: Props) {
             className="tb-btn"
             title={t("reader.tbOpenInBrowser")}
             aria-label={t("reader.tbOpenInBrowser")}
-            onClick={() => openUrl(a.url!).catch(() => {})}
+            onClick={() => shell.open(a.url!).catch(() => {})}
           >
             <Icon name="open" size={16} />
           </button>
@@ -934,7 +934,7 @@ export default function Reader({ onToast }: Props) {
             <span className="reader-webview-url">{a.url}</span>
             <button
               className="reader-webview-open"
-              onClick={() => openUrl(a.url!).catch(() => {})}
+              onClick={() => shell.open(a.url!).catch(() => {})}
             >
               {t("reader.tbOpenInBrowser")}
             </button>

@@ -4,13 +4,14 @@ use crate::db;
 use crate::db::setting_flag as flag;
 use crate::state::AppState;
 use chrono::{Local, Timelike};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_notification::NotificationExt;
+use cr24::AppHandle;
 
 /// Refresh the Dock badge to the unread count (or clear it when disabled).
 pub async fn update_badge(app: &AppHandle) {
+    let Ok(state) = app.state::<AppState>() else {
+        return;
+    };
     let count = {
-        let state = app.state::<AppState>();
         let conn = state.read().await;
         if !flag(&conn, "notify_badge", true) {
             0
@@ -18,14 +19,16 @@ pub async fn update_badge(app: &AppHandle) {
             db::count_unread(&conn).unwrap_or(0)
         }
     };
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_badge_count(if count > 0 { Some(count) } else { None });
+    if count > 0 {
+        let label = count.to_string();
+        app.set_dock_badge(Some(&label));
+    } else {
+        app.set_dock_badge(None);
     }
 }
 
 /// Localised "new articles" notification body for the active UI language.
 fn new_articles_body(lang: &str, count: usize) -> String {
-    // Defaults to English — the app's fallback language — when unset.
     match lang {
         "zh" => format!("{count} 篇新文章"),
         "ja" => format!("新着記事 {count} 件"),
@@ -39,18 +42,15 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
     if count == 0 {
         return;
     }
-    // Skip the notification when the window is already focused — the new
-    // articles just appear in the list; an OS notification would only
-    // interrupt content the user is actively looking at.
-    let focused = app
-        .get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false);
+    // Skip the notification when the window is already focused.
+    let focused = app.window("main").map(|w| w.is_focused()).unwrap_or(false);
     if focused {
         return;
     }
+    let Ok(state) = app.state::<AppState>() else {
+        return;
+    };
     let (sound, lang) = {
-        let state = app.state::<AppState>();
         let conn = state.read().await;
         if !flag(&conn, "notify_enabled", true) {
             return;
@@ -68,13 +68,5 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
         (flag(&conn, "notify_sound", false), lang)
     };
 
-    let mut builder = app
-        .notification()
-        .builder()
-        .title("Papr")
-        .body(new_articles_body(&lang, count));
-    if sound {
-        builder = builder.sound("default");
-    }
-    let _ = builder.show();
+    app.show_notification_ex("Papr", "", &new_articles_body(&lang, count), sound);
 }

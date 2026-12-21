@@ -1,18 +1,13 @@
-//! The desktop refresh scheduler: a Tauri-aware wrapper around the UI-free
+//! The desktop refresh scheduler: a cr24-aware wrapper around the UI-free
 //! [`papr_core::ingestion::refresh::refresh_core`].
-//!
-//! `refresh_all` adds what only the desktop app needs — single-flight locking,
-//! a progress channel to the webview, new-article notifications, FreshRSS sync
-//! and tray/badge updates — while the actual fetch/parse/ingest pipeline lives
-//! in `papr-core` so the agent CLI can drive the same code headlessly.
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::ingestion::refresh;
 use crate::models::RefreshProgress;
 use crate::state::AppState;
 use crate::{notify, sync, tray};
+use cr24::{AppHandle, Channel};
 use std::time::Duration;
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 
 // Re-exported so existing callers (`commands`, `tray`) keep referring to
 // `scheduler::RefreshScope` / `scheduler::NEWSLETTER_POLL_TIMEOUT_SECS`.
@@ -28,12 +23,10 @@ pub async fn refresh_all(
     wait_if_busy: bool,
     scope: RefreshScope,
 ) -> AppResult<usize> {
-    let state = app.state::<AppState>();
+    let state = app
+        .state::<AppState>()
+        .map_err(|e| AppError::other(e.to_string()))?;
 
-    // Only one refresh at a time: the manual command and the periodic scheduler
-    // would otherwise duplicate every fetch. `wait_if_busy` callers (OPML
-    // import) queue behind an in-flight run so their freshly added feeds still
-    // get fetched; everyone else bows out cleanly.
     let _refresh_guard = if wait_if_busy {
         state.refresh_lock.lock().await
     } else {
@@ -42,8 +35,8 @@ pub async fn refresh_all(
             Err(_) => {
                 log::debug!("refresh already in progress; skipping this run");
                 if let Some(p) = &progress {
-                    let _ = p.send(RefreshProgress::Started { total: 0 });
-                    let _ = p.send(RefreshProgress::Finished { new_articles: 0 });
+                    let _ = p.send(&RefreshProgress::Started { total: 0 });
+                    let _ = p.send(&RefreshProgress::Finished { new_articles: 0 });
                 }
                 return Ok(0);
             }
@@ -53,28 +46,23 @@ pub async fn refresh_all(
     let client = state.http();
     let summary = refresh::refresh_core(&state.db, &client, scope, |event| {
         if let Some(p) = &progress {
-            let _ = p.send(event);
+            let _ = p.send(&event);
         }
     })
     .await?;
 
-    // Background scheduler with nothing due this cycle: bow out before the
-    // heavier tail (sync, notifications, tray) so an idle tick is genuinely idle.
     if !summary.ran {
         return Ok(0);
     }
 
     let total_new = summary.new_articles;
-    let _ = app.emit("feeds-updated", total_new);
+    let _ = app.emit_all("feeds-updated", &total_new);
 
     notify::notify_new_articles(app, total_new).await;
 
-    // Reconcile read/starred state with the sync server, if one is connected.
-    // A sync mutates article state and may add feeds, so emit `feeds-updated`
-    // again afterwards — the first emit fired before the sync touched the DB.
     match sync::run_if_connected(&state.db, &client).await {
         Ok(true) => {
-            let _ = app.emit("feeds-updated", 0);
+            let _ = app.emit_all("feeds-updated", &0);
         }
         Ok(false) => {}
         Err(e) => log::warn!("sync failed: {e}"),
@@ -85,18 +73,16 @@ pub async fn refresh_all(
     Ok(total_new)
 }
 
-/// How often the background loop wakes to look for *due* feeds. Each tick is a
-/// cheap indexed query (and an early return when nothing is due), so a short,
-/// fixed cadence keeps per-feed intervals honoured to within one tick.
+/// How often the background loop wakes to look for *due* feeds.
 const SCHEDULER_TICK: Duration = Duration::from_secs(60);
 
-/// Spawn the background refresh loop. The app must stay resident (tray) for this
-/// to run — macOS does not execute the process after the app is quit.
+/// Spawn the background refresh loop.
 pub fn spawn_scheduler(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    let app2 = app.clone();
+    app.spawn(async move {
         tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
-            if let Err(e) = refresh_all(&app, None, false, RefreshScope::Due).await {
+            if let Err(e) = refresh_all(&app2, None, false, RefreshScope::Due).await {
                 log::warn!("scheduled refresh failed: {e}");
             }
             tokio::time::sleep(SCHEDULER_TICK).await;

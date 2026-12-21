@@ -1,4 +1,4 @@
-//! Tauri command surface — the typed IPC boundary the React frontend calls.
+//! cr24 command surface — the typed IPC boundary the React frontend calls.
 //! All SQL is delegated to `db`; commands only orchestrate.
 
 use crate::ai::{self, AiConfig, AiEvent};
@@ -10,59 +10,130 @@ use crate::ingestion::newsletter::{self, NewsletterConfig};
 use crate::ingestion::sources::{self, Normalized};
 use crate::ingestion::{fetch, parse};
 use crate::models::*;
-use crate::scheduler;
 use crate::opml;
 use crate::sanitize;
+use crate::scheduler;
 use crate::state::AppState;
 use crate::translate;
+use cr24::{AppHandle, Bytes, Channel, State};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
-// ─────────────────────────── native chrome ───────────────────────────
+fn app_state(app: &AppHandle) -> AppResult<State<AppState>> {
+    app.state::<AppState>()
+        .map_err(|e| AppError::other(e.to_string()))
+}
 
-/// Repaint the native window + webview backing to `(r, g, b)` so a live resize
-/// never flashes a mismatched strip at the dragged edge. macOS-only effect (see
-/// `backing::apply`, which pins drawsBackground / underPageBackgroundColor /
-/// NSWindow); a harmless no-op elsewhere. Called from the frontend on every
-/// theme change, alongside Tauri's cross-platform `setBackgroundColor`.
-#[tauri::command]
-pub fn set_native_backing(window: tauri::WebviewWindow, r: u8, g: u8, b: u8) {
-    crate::backing::apply(&window, r, g, b);
+// ─────────────────────────── app metadata & autostart ───────────────────────────
+
+#[cr24::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> AppResult<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| AppError::other("HOME directory not set"))?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.thomas.papr.plist"))
+}
+
+#[cr24::command]
+pub async fn autostart_is_enabled() -> AppResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(launch_agent_path()?.exists())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[cr24::command]
+pub async fn autostart_set_enabled(enabled: bool) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist = launch_agent_path()?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| AppError::other(format!("current_exe: {e}")))?;
+            if let Some(parent) = plist.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AppError::other(format!("create LaunchAgents: {e}")))?;
+            }
+            let exe_escaped = exe
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let content = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.thomas.papr</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe_escaped}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&plist, content)
+                .map_err(|e| AppError::other(format!("write LaunchAgent: {e}")))?;
+        } else if plist.exists() {
+            std::fs::remove_file(&plist)
+                .map_err(|e| AppError::other(format!("remove LaunchAgent: {e}")))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
 }
 
 // ─────────────────────────── folders ───────────────────────────
 
-#[tauri::command]
-pub async fn list_folders(state: State<'_, AppState>) -> AppResult<Vec<Folder>> {
+#[cr24::command]
+pub async fn list_folders(state: State<AppState>) -> AppResult<Vec<Folder>> {
     let conn = state.read().await;
     db::list_folders(&conn)
 }
 
-#[tauri::command]
-pub async fn create_folder(state: State<'_, AppState>, name: String) -> AppResult<i64> {
+#[cr24::command]
+pub async fn create_folder(state: State<AppState>, name: String) -> AppResult<i64> {
     let conn = state.db.lock().await;
     db::create_folder(&conn, &name)
 }
 
-#[tauri::command]
-pub async fn rename_folder(state: State<'_, AppState>, id: i64, name: String) -> AppResult<()> {
+#[cr24::command]
+pub async fn rename_folder(state: State<AppState>, id: i64, name: String) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::rename_folder(&conn, id, &name)
 }
 
-#[tauri::command]
-pub async fn delete_folder(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+#[cr24::command]
+pub async fn delete_folder(state: State<AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_folder(&conn, id)
 }
 
 // ─────────────────────────── feeds ───────────────────────────
 
-#[tauri::command]
-pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
+#[cr24::command]
+pub async fn list_feeds(state: State<AppState>) -> AppResult<Vec<Feed>> {
     let conn = state.read().await;
     db::list_feeds(&conn)
 }
@@ -72,9 +143,9 @@ pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
 /// YouTube channels, subreddits, Mastodon profiles — and rewrites them to the
 /// real feed URL first (feature F5). Fetches once so the feed is immediately
 /// populated, then returns the stored feed.
-#[tauri::command]
+#[cr24::command]
 pub async fn add_feed(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     url: String,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
@@ -227,9 +298,9 @@ pub async fn add_feed(
 ///
 /// A failed page fetch is non-fatal — the directory results are still
 /// returned — so a typo or an offline site does not break discovery.
-#[tauri::command]
+#[cr24::command]
 pub async fn search_feed_directory(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     query: String,
     lang: String,
 ) -> AppResult<Vec<DiscoveryResult>> {
@@ -265,15 +336,15 @@ pub async fn search_feed_directory(
     Ok(results)
 }
 
-#[tauri::command]
-pub async fn delete_feed(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+#[cr24::command]
+pub async fn delete_feed(state: State<AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_feed(&conn, id)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn move_feed(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     folder_id: Option<i64>,
 ) -> AppResult<()> {
@@ -284,9 +355,9 @@ pub async fn move_feed(
 /// Set a feed's per-feed refresh interval. `None` reverts it to the global
 /// interval; `Some(525600)` (the "off" sentinel) opts the feed out of
 /// automatic refresh. The change is honoured on the scheduler's next tick.
-#[tauri::command]
+#[cr24::command]
 pub async fn set_feed_refresh_interval(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     minutes: Option<i64>,
 ) -> AppResult<()> {
@@ -296,9 +367,9 @@ pub async fn set_feed_refresh_interval(
 
 /// Toggle a feed's auto-translate flag. When on, opening any article from this
 /// feed automatically translates it into the configured target language.
-#[tauri::command]
+#[cr24::command]
 pub async fn set_feed_auto_translate(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     enabled: bool,
 ) -> AppResult<()> {
@@ -309,9 +380,9 @@ pub async fn set_feed_auto_translate(
 /// Set a feed's per-feed open mode — how its articles open in the reader pane.
 /// `None` reverts the feed to the default behaviour (reader view, honouring
 /// the global auto-extract preference).
-#[tauri::command]
+#[cr24::command]
 pub async fn set_feed_open_mode(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     mode: Option<String>,
 ) -> AppResult<()> {
@@ -324,15 +395,15 @@ pub async fn set_feed_open_mode(
     db::set_feed_open_mode(&conn, id, mode.as_deref())
 }
 
-#[tauri::command]
-pub async fn rename_feed(state: State<'_, AppState>, id: i64, title: String) -> AppResult<()> {
+#[cr24::command]
+pub async fn rename_feed(state: State<AppState>, id: i64, title: String) -> AppResult<()> {
     // `db::rename_feed` trims and rejects an empty title — the one chokepoint.
     let conn = state.db.lock().await;
     db::rename_feed(&conn, id, &title)
 }
 
 /// Refresh every feed, streaming progress to the frontend over `on_progress`.
-#[tauri::command]
+#[cr24::command]
 pub async fn refresh_feeds(
     app: AppHandle,
     on_progress: Channel<RefreshProgress>,
@@ -351,9 +422,9 @@ pub async fn refresh_feeds(
 
 // ─────────────────────────── articles ───────────────────────────
 
-#[tauri::command]
+#[cr24::command]
 pub async fn list_articles(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     query: ArticleQuery,
     unread_only: bool,
     search: Option<String>,
@@ -377,9 +448,9 @@ pub async fn list_articles(
 /// unread filter + sort), or `None` if it isn't in that list. The frontend uses
 /// it to page the virtual list down to an article opened from search and scroll
 /// it into view.
-#[tauri::command]
+#[cr24::command]
 pub async fn article_index(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     query: ArticleQuery,
     unread_only: bool,
     oldest_first: bool,
@@ -389,8 +460,8 @@ pub async fn article_index(
     db::article_index(&conn, &query, unread_only, oldest_first, article_id)
 }
 
-#[tauri::command]
-pub async fn get_article(state: State<'_, AppState>, id: i64) -> AppResult<ArticleDetail> {
+#[cr24::command]
+pub async fn get_article(state: State<AppState>, id: i64) -> AppResult<ArticleDetail> {
     let conn = state.read().await;
     db::get_article(&conn, id)
 }
@@ -409,10 +480,10 @@ async fn refresh_unread_surfaces(app: &AppHandle) {
     crate::tray::refresh(app).await;
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
     {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         let conn = state.db.lock().await;
         db::set_read(&conn, id, read)?;
         enqueue_if_connected(&conn, id, "read", read);
@@ -421,29 +492,29 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
-    let state = app.state::<AppState>();
+    let state = app_state(&app)?;
     let conn = state.db.lock().await;
     db::set_starred(&conn, id, starred)?;
     enqueue_if_connected(&conn, id, "starred", starred);
     Ok(())
 }
 
-#[tauri::command]
-pub async fn mark_read_later(state: State<'_, AppState>, id: i64, value: bool) -> AppResult<()> {
+#[cr24::command]
+pub async fn mark_read_later(state: State<AppState>, id: i64, value: bool) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::set_read_later(&conn, id, value)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usize> {
     let n = {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         let conn = state.db.lock().await;
         db::mark_all_read(&conn, &query, db::is_freshrss_connected(&conn))?
     };
-    let _ = app.emit("feeds-updated", 0);
+    let _ = app.emit_all("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
 }
@@ -456,8 +527,8 @@ pub struct SmartCounts {
     read_later: i64,
 }
 
-#[tauri::command]
-pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> {
+#[cr24::command]
+pub async fn smart_counts(state: State<AppState>) -> AppResult<SmartCounts> {
     let conn = state.read().await;
     let (unread, starred, read_later) = db::smart_counts(&conn)?;
     Ok(SmartCounts {
@@ -471,8 +542,8 @@ pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> 
 
 /// Fetch the article's source page and extract its full text (Readability).
 /// Stores the result so subsequent reads are instant/offline.
-#[tauri::command]
-pub async fn extract_fulltext(state: State<'_, AppState>, article_id: i64) -> AppResult<String> {
+#[cr24::command]
+pub async fn extract_fulltext(state: State<AppState>, article_id: i64) -> AppResult<String> {
     let url = {
         let conn = state.read().await;
         db::get_article(&conn, article_id)?
@@ -580,49 +651,43 @@ async fn fetch_image_bytes(
 /// Fetch an image's bytes for the webview — the retry path for images the
 /// webview itself failed to load. See [`fetch_image_bytes`] for why the fetch
 /// lives in Rust.
-#[tauri::command]
+#[cr24::command]
 pub async fn fetch_image(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     url: String,
     page_url: Option<String>,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<Bytes> {
     let http = state.http();
-    fetch_image_bytes(&http, &url, page_url.as_deref()).await
+    let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
+    Ok(Bytes::from(bytes))
 }
 
 /// The reader's "Save image" action. Fetches the bytes through the same
 /// hotlink-protection walk as [`fetch_image`], then hands them to a native save
-/// dialog and writes the chosen file — all in Rust, so a large image never
-/// round-trips the JSON-shaped IPC channel as a number array.
+/// dialog and writes the chosen file — all in Rust.
 ///
 /// Returns `false` when the user cancels the dialog; the frontend shows a
 /// success toast only when a file was actually written.
-#[tauri::command]
+#[cr24::command]
 pub async fn save_image(
     app: AppHandle,
     url: String,
     page_url: Option<String>,
 ) -> AppResult<bool> {
-    // Fetch first: a failed or unsupported URL errors out without ever showing
-    // a dangling save dialog.
-    let http = app.state::<AppState>().http();
+    let http = app_state(&app)?.http();
     let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
-    let path = app
-        .dialog()
-        .file()
+    let handle = cr24::dialog::AsyncFileDialog::new()
         .add_filter(
             "Image",
             &["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"],
         )
         .set_file_name(image_filename(&url))
-        .blocking_save_file();
-    let Some(path) = path else {
-        return Ok(false); // user cancelled
+        .save_file()
+        .await;
+    let Some(handle) = handle else {
+        return Ok(false);
     };
-    let path = path
-        .into_path()
-        .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
-    write_bytes(path, bytes).await?;
+    write_bytes(handle.path().to_path_buf(), bytes).await?;
     Ok(true)
 }
 
@@ -642,11 +707,11 @@ fn image_filename(url: &str) -> String {
 
 // ─────────────────────────── OPML ───────────────────────────
 
-#[tauri::command]
+#[cr24::command]
 pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
     let imported = opml::parse(&content)?;
     let count = {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         let conn = state.db.lock().await;
         // One transaction for the whole import — a mid-list failure rolls
         // back rather than leaving feeds (and auto-created folders) partly
@@ -676,19 +741,16 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
         tx.commit()?;
         added
     };
-    // Newly imported feeds have no articles yet — kick off a refresh. Pass
-    // wait_if_busy so it queues behind any in-flight refresh instead of
-    // skipping and leaving the imported feeds empty until the next tick.
     let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
+    app.spawn(async move {
         let _ =
             scheduler::refresh_all(&app2, None, true, scheduler::RefreshScope::All).await;
     });
     Ok(count)
 }
 
-#[tauri::command]
-pub async fn export_opml(state: State<'_, AppState>) -> AppResult<String> {
+#[cr24::command]
+pub async fn export_opml(state: State<AppState>) -> AppResult<String> {
     let conn = state.read().await;
     let feeds = db::feeds_for_export(&conn)?;
     opml::build(&feeds)
@@ -701,7 +763,7 @@ pub async fn export_opml(state: State<'_, AppState>) -> AppResult<String> {
 /// native save dialog.
 async fn write_bytes(path: PathBuf, bytes: Vec<u8>) -> AppResult<()> {
     let display = path.display().to_string();
-    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, &bytes))
+    tokio::task::spawn_blocking(move || std::fs::write(&path, &bytes))
         .await
         .map_err(|e| AppError::other(format!("write {display}: {e}")))?
         .map_err(|e| AppError::other(format!("write {display}: {e}")))
@@ -709,36 +771,37 @@ async fn write_bytes(path: PathBuf, bytes: Vec<u8>) -> AppResult<()> {
 
 /// Keep destination selection and writing in the same trusted command: the
 /// webview can never supply an arbitrary filesystem path.
-#[tauri::command]
+#[cr24::command]
 pub async fn save_text_file(
-    app: AppHandle,
     content: String,
     default_name: String,
     filter_name: String,
     extensions: Vec<String>,
 ) -> AppResult<bool> {
     let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
-    let Some(path) = app.dialog().file()
+    let Some(handle) = cr24::dialog::AsyncFileDialog::new()
         .add_filter(filter_name, &extensions)
         .set_file_name(default_name)
-        .blocking_save_file() else { return Ok(false); };
-    let path = path.into_path()
-        .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
-    write_bytes(path, content.into_bytes()).await?;
+        .save_file()
+        .await
+    else {
+        return Ok(false);
+    };
+    write_bytes(handle.path().to_path_buf(), content.into_bytes()).await?;
     Ok(true)
 }
 
 // ─────────────────────────── settings ───────────────────────────
 
-#[tauri::command]
-pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
+#[cr24::command]
+pub async fn get_setting(state: State<AppState>, key: String) -> AppResult<Option<String>> {
     let conn = state.read().await;
     db::get_setting(&conn, &key)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn set_setting(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     key: String,
     value: String,
 ) -> AppResult<()> {
@@ -746,9 +809,9 @@ pub async fn set_setting(
     db::set_setting(&conn, &key, &value)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn configure_ai_provider(
-    state: State<'_, AppState>, provider: String, model: Option<String>, base_url: Option<String>,
+    state: State<AppState>, provider: String, model: Option<String>, base_url: Option<String>,
 ) -> AppResult<(String, String)> {
     let conn = state.db.lock().await;
     db::configure_ai_provider(&conn, &provider, model.as_deref(), base_url.as_deref())
@@ -779,14 +842,16 @@ async fn stream_to_channel(
     on_token: &Channel<AiEvent>,
     max_tokens: u32,
 ) -> AppResult<ai::ChatOutcome> {
-    let mut sink = |delta: &str| on_token.send(AiEvent::Delta(delta.to_string())).is_ok();
+    let mut sink = |delta: &str| {
+        !on_token.is_closed() && on_token.send(&AiEvent::Delta(delta.to_string())).is_ok()
+    };
     let result = ai::stream_chat(http, cfg, system, user, &mut sink, max_tokens).await;
     match &result {
         Ok(_) => {
-            let _ = on_token.send(AiEvent::Done);
+            let _ = on_token.send(&AiEvent::Done);
         }
         Err(e) => {
-            let _ = on_token.send(AiEvent::Error(e.to_string()));
+            let _ = on_token.send(&AiEvent::Error(e.to_string()));
         }
     }
     result
@@ -844,9 +909,9 @@ fn translate_target_lang(conn: &rusqlite::Connection) -> String {
 /// The arguments are what the settings form currently holds: the button has to
 /// work before the fields are saved. Omitted arguments use stored settings;
 /// explicit empty model/URL values use the provider defaults.
-#[tauri::command]
+#[cr24::command]
 pub async fn ai_test(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     provider: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
@@ -867,9 +932,9 @@ pub async fn ai_test(
 }
 
 /// Stream an AI summary of one article; the full summary is also persisted.
-#[tauri::command]
+#[cr24::command]
 pub async fn ai_summarize(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
@@ -917,9 +982,9 @@ pub async fn ai_summarize(
 
 /// Answer a question using the user's subscribed articles as RAG context.
 /// Retrieval currently uses FTS5 keyword search (semantic search is Phase 5).
-#[tauri::command]
+#[cr24::command]
 pub async fn ai_ask(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     question: String,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
@@ -961,9 +1026,9 @@ pub async fn ai_ask(
 }
 
 /// Stream an AI briefing that synthesizes the most recent articles by theme.
-#[tauri::command]
+#[cr24::command]
 pub async fn ai_digest(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
     let (cfg, articles, lang) = {
@@ -1053,9 +1118,9 @@ fn text_for_selector(fragment: &str, selector: &str) -> String {
 /// not reuse `ai_translate`: the reader command translates full article HTML,
 /// whereas the list needs title + short body preview jobs that can be scheduled
 /// as rows enter the virtualized viewport.
-#[tauri::command]
+#[cr24::command]
 pub async fn translate_article_preview(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
     lang: String,
     engine: String,
@@ -1145,9 +1210,9 @@ pub async fn translate_article_preview(
 /// The work runs to completion independently of the reader view, so the frontend
 /// can start several translations at once and switch articles without
 /// interrupting any of them.
-#[tauri::command]
+#[cr24::command]
 pub async fn ai_translate(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
     lang: String,
     engine: String,
@@ -1186,7 +1251,7 @@ pub async fn ai_translate(
     // request and a long one is chunked to fit the engine's per-call limits.
     let batches = translate::chunk_blocks(&source_html, translate::chunk_budget(&engine));
     let total = batches.len();
-    let _ = on_event.send(TranslateEvent::Start { total });
+    let _ = on_event.send(&TranslateEvent::Start { total });
 
     let system = translate::translate_system_prompt(translate::language_name(&target));
     let mut full = String::new();
@@ -1199,7 +1264,7 @@ pub async fn ai_translate(
         let clean = sanitize::sanitize(raw.trim(), None);
         full.push_str(&clean);
         full.push('\n');
-        let _ = on_event.send(TranslateEvent::Batch { html: clean, done: i + 1 });
+        let _ = on_event.send(&TranslateEvent::Batch { html: clean, done: i + 1 });
     }
 
     let final_html = full.trim().to_string();
@@ -1207,7 +1272,7 @@ pub async fn ai_translate(
         let conn = state.db.lock().await;
         db::set_translation(&conn, article_id, &final_html, &target)?;
     }
-    let _ = on_event.send(TranslateEvent::Done { html: final_html });
+    let _ = on_event.send(&TranslateEvent::Done { html: final_html });
     Ok(())
 }
 
@@ -1221,8 +1286,8 @@ pub struct StorageStats {
     feed_count: i64,
 }
 
-#[tauri::command]
-pub async fn storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats> {
+#[cr24::command]
+pub async fn storage_stats(state: State<AppState>) -> AppResult<StorageStats> {
     let conn = state.read().await;
     let (db_bytes, article_count, feed_count) = db::storage_stats(&conn)?;
     Ok(StorageStats {
@@ -1233,40 +1298,40 @@ pub async fn storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats
 }
 
 /// Delete read articles older than `days` (starred / read-later are kept).
-#[tauri::command]
+#[cr24::command]
 pub async fn cleanup_articles(app: AppHandle, days: i64) -> AppResult<usize> {
     let n = {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         let conn = state.db.lock().await;
         db::cleanup_old_articles(&conn, days)?
     };
-    let _ = app.emit("feeds-updated", 0);
+    let _ = app.emit_all("feeds-updated", &0);
     Ok(n)
 }
 
 /// Reclaim free database pages.
-#[tauri::command]
-pub async fn vacuum_db(state: State<'_, AppState>) -> AppResult<()> {
+#[cr24::command]
+pub async fn vacuum_db(state: State<AppState>) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::vacuum(&conn)
 }
 
 /// Clear every stored setting (AI keys, sync credentials, preferences).
-#[tauri::command]
-pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
+#[cr24::command]
+pub async fn reset_settings(state: State<AppState>) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::reset_settings(&conn)
 }
 
 /// Delete all feeds, folders and articles. Irreversible.
-#[tauri::command]
+#[cr24::command]
 pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
     {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         let conn = state.db.lock().await;
         db::clear_all_data(&conn)?;
     }
-    let _ = app.emit("feeds-updated", 0);
+    let _ = app.emit_all("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(())
 }
@@ -1275,8 +1340,8 @@ pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
 
 /// Rebuild the HTTP client from the persisted proxy / timeout settings so the
 /// change takes effect without an app restart.
-#[tauri::command]
-pub async fn apply_network_settings(state: State<'_, AppState>) -> AppResult<()> {
+#[cr24::command]
+pub async fn apply_network_settings(state: State<AppState>) -> AppResult<()> {
     let client = {
         // Pure settings read — use the read pool, not the writer lock.
         let conn = state.read().await;
@@ -1299,7 +1364,7 @@ pub struct FreshRssStatus {
     provider: String,
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn freshrss_connect(
     app: AppHandle,
     url: String,
@@ -1307,19 +1372,21 @@ pub async fn freshrss_connect(
     password: String,
     provider: Option<String>,
 ) -> AppResult<()> {
-    let state = app.state::<AppState>();
+    let state = app_state(&app)?;
     crate::sync::connect(&state.db, &state.http(), &url, &username, &password, provider.as_deref())
         .await
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn freshrss_disconnect(app: AppHandle) -> AppResult<()> {
-    crate::sync::disconnect(&app.state::<AppState>().db).await
+    let state = app_state(&app)?;
+    crate::sync::disconnect(&state.db).await
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn freshrss_status(app: AppHandle) -> AppResult<FreshRssStatus> {
-    let info = crate::sync::connected_url(&app.state::<AppState>().db).await?;
+    let state = app_state(&app)?;
+    let info = crate::sync::connected_url(&state.db).await?;
     let (url, provider) = match info {
         Some((u, p)) => (Some(u), p),
         None => (None, "freshrss".to_string()),
@@ -1332,19 +1399,19 @@ pub async fn freshrss_status(app: AppHandle) -> AppResult<FreshRssStatus> {
 }
 
 /// Run a full FreshRSS sync now; returns the number of reconciled articles.
-#[tauri::command]
+#[cr24::command]
 pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
     let n = {
-        let state = app.state::<AppState>();
+        let state = app_state(&app)?;
         crate::sync::sync_now(&state.db, &state.http()).await?
     };
-    let _ = app.emit("feeds-updated", 0);
+    let _ = app.emit_all("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
 }
 
 /// Rebuild the tray menu — used after a language change.
-#[tauri::command]
+#[cr24::command]
 pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
     crate::tray::refresh(&app).await;
     Ok(())
@@ -1353,21 +1420,21 @@ pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
 /// Drain a `papr://subscribe` URL that was delivered before the webview could
 /// receive the `deep-link-subscribe` event (a cold-start launch). The frontend
 /// calls this once on mount; returns `None` when there is nothing pending.
-#[tauri::command]
-pub async fn take_pending_deep_link(state: State<'_, AppState>) -> AppResult<Option<String>> {
+#[cr24::command]
+pub async fn take_pending_deep_link(state: State<AppState>) -> AppResult<Option<String>> {
     Ok(state.take_pending_deep_link())
 }
 
 // ─────────────────────────── tags ───────────────────────────
 
-#[tauri::command]
-pub async fn list_tags(state: State<'_, AppState>) -> AppResult<Vec<Tag>> {
+#[cr24::command]
+pub async fn list_tags(state: State<AppState>) -> AppResult<Vec<Tag>> {
     let conn = state.read().await;
     db::list_tags(&conn)
 }
 
-#[tauri::command]
-pub async fn create_tag(state: State<'_, AppState>, name: String) -> AppResult<i64> {
+#[cr24::command]
+pub async fn create_tag(state: State<AppState>, name: String) -> AppResult<i64> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::code("emptyTagName"));
@@ -1376,8 +1443,8 @@ pub async fn create_tag(state: State<'_, AppState>, name: String) -> AppResult<i
     db::create_tag(&conn, name)
 }
 
-#[tauri::command]
-pub async fn rename_tag(state: State<'_, AppState>, id: i64, name: String) -> AppResult<()> {
+#[cr24::command]
+pub async fn rename_tag(state: State<AppState>, id: i64, name: String) -> AppResult<()> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::code("emptyTagName"));
@@ -1386,9 +1453,9 @@ pub async fn rename_tag(state: State<'_, AppState>, id: i64, name: String) -> Ap
     db::rename_tag(&conn, id, name)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn set_tag_color(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     color: String,
 ) -> AppResult<()> {
@@ -1396,16 +1463,16 @@ pub async fn set_tag_color(
     db::set_tag_color(&conn, id, &color)
 }
 
-#[tauri::command]
-pub async fn delete_tag(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+#[cr24::command]
+pub async fn delete_tag(state: State<AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_tag(&conn, id)
 }
 
 /// Attach or detach a tag from one article.
-#[tauri::command]
+#[cr24::command]
 pub async fn set_article_tag(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
     tag_id: i64,
     on: bool,
@@ -1416,15 +1483,15 @@ pub async fn set_article_tag(
 
 // ─────────────────────────── filter rules ───────────────────────────
 
-#[tauri::command]
-pub async fn list_rules(state: State<'_, AppState>) -> AppResult<Vec<Rule>> {
+#[cr24::command]
+pub async fn list_rules(state: State<AppState>) -> AppResult<Vec<Rule>> {
     let conn = state.read().await;
     db::list_rules(&conn)
 }
 
-#[tauri::command]
+#[cr24::command]
 pub async fn create_rule(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     name: String,
     feed_id: Option<i64>,
     field: String,
@@ -1438,10 +1505,10 @@ pub async fn create_rule(
     db::create_rule(&conn, name.trim(), feed_id, &field, query.trim(), &action)
 }
 
-#[tauri::command]
+#[cr24::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_rule(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     name: String,
     enabled: bool,
@@ -1457,8 +1524,8 @@ pub async fn update_rule(
     db::update_rule(&conn, id, name.trim(), enabled, feed_id, &field, query.trim(), &action)
 }
 
-#[tauri::command]
-pub async fn delete_rule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+#[cr24::command]
+pub async fn delete_rule(state: State<AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_rule(&conn, id)
 }
@@ -1467,9 +1534,9 @@ pub async fn delete_rule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
 /// how many were acted on. The frontend calls this right after saving a rule so
 /// an enabled rule affects the existing backlog, not just future articles. A
 /// `skip` rule deletes its matches, so the UI confirms before invoking this.
-#[tauri::command]
+#[cr24::command]
 pub async fn apply_rule_to_existing(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     feed_id: Option<i64>,
     field: String,
     query: String,
@@ -1483,8 +1550,8 @@ pub async fn apply_rule_to_existing(
 }
 
 /// Persist a reordered tag list (ids in the new display order).
-#[tauri::command]
-pub async fn reorder_tags(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
+#[cr24::command]
+pub async fn reorder_tags(state: State<AppState>, ids: Vec<i64>) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::reorder_tags(&conn, &ids)
 }
@@ -1497,9 +1564,9 @@ pub struct RulePreview {
 }
 
 /// Dry-run a draft rule against already-stored articles.
-#[tauri::command]
+#[cr24::command]
 pub async fn preview_rule(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     feed_id: Option<i64>,
     field: String,
     query: String,
@@ -1542,9 +1609,9 @@ pub struct NewsletterInput {
 /// the mailbox once, ingests whatever it finds, and persists the source so the
 /// background scheduler keeps polling it. Backed by a `feeds` row plus an
 /// entry in `newsletter_sources` (see migration #10).
-#[tauri::command]
+#[cr24::command]
 pub async fn add_newsletter_source(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     input: NewsletterInput,
 ) -> AppResult<Feed> {
     let cfg = NewsletterConfig {
@@ -1640,9 +1707,9 @@ pub async fn add_newsletter_source(
 }
 
 /// Every configured newsletter source (passwords omitted).
-#[tauri::command]
+#[cr24::command]
 pub async fn list_newsletter_sources(
-    state: State<'_, AppState>,
+    state: State<AppState>,
 ) -> AppResult<Vec<NewsletterSource>> {
     let conn = state.read().await;
     Ok(db::list_newsletter_sources(&conn)?
@@ -1659,9 +1726,9 @@ pub async fn list_newsletter_sources(
 }
 
 /// Remove a newsletter source and all of its ingested articles.
-#[tauri::command]
+#[cr24::command]
 pub async fn remove_newsletter_source(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     feed_id: i64,
 ) -> AppResult<()> {
     let conn = state.db.lock().await;
@@ -1672,10 +1739,10 @@ pub async fn remove_newsletter_source(
 
 /// Create a highlight on an article. The frontend supplies the quote plus its
 /// anchoring context (prefix / suffix window and the plain-text offset).
-#[tauri::command]
+#[cr24::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_highlight(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
     quote: String,
     prefix: String,
@@ -1703,9 +1770,9 @@ pub async fn create_highlight(
 }
 
 /// Every highlight on one article, in reading order.
-#[tauri::command]
+#[cr24::command]
 pub async fn list_highlights(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     article_id: i64,
 ) -> AppResult<Vec<Highlight>> {
     let conn = state.read().await;
@@ -1713,16 +1780,16 @@ pub async fn list_highlights(
 }
 
 /// Every highlight across all articles — for the Highlights browser.
-#[tauri::command]
-pub async fn list_all_highlights(state: State<'_, AppState>) -> AppResult<Vec<Highlight>> {
+#[cr24::command]
+pub async fn list_all_highlights(state: State<AppState>) -> AppResult<Vec<Highlight>> {
     let conn = state.read().await;
     db::list_all_highlights(&conn)
 }
 
 /// Replace a highlight's note (an empty string clears it).
-#[tauri::command]
+#[cr24::command]
 pub async fn update_highlight_note(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     note: String,
 ) -> AppResult<()> {
@@ -1731,9 +1798,9 @@ pub async fn update_highlight_note(
 }
 
 /// Change a highlight's colour (a palette key).
-#[tauri::command]
+#[cr24::command]
 pub async fn set_highlight_color(
-    state: State<'_, AppState>,
+    state: State<AppState>,
     id: i64,
     color: String,
 ) -> AppResult<()> {
@@ -1741,8 +1808,8 @@ pub async fn set_highlight_color(
     db::set_highlight_color(&conn, id, &color)
 }
 
-#[tauri::command]
-pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+#[cr24::command]
+pub async fn delete_highlight(state: State<AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_highlight(&conn, id)
 }
