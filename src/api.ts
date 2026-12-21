@@ -1,6 +1,6 @@
-// Thin typed wrappers over the Tauri command surface (src-tauri/src/commands.rs).
+// Thin typed wrappers over the cr24 command surface (src-tauri/src/commands.rs).
 
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke, Channel } from "@cr24/api";
 import { imageBytes, type ImageBytesResponse } from "./lib/imageBytes";
 import type {
   AiEvent,
@@ -377,3 +377,9 @@ export const closePageView = () => invoke<void>("close_page_view");
 
 export const configureAiProvider = (provider: string, model?: string, baseUrl?: string) =>
   invoke<[string, string]>("configure_ai_provider", { provider, model, baseUrl });
+
+// ── app metadata & launch at login ──
+export const appVersion = () => invoke<string>("app_version");
+export const autostartIsEnabled = () => invoke<boolean>("autostart_is_enabled");
+export const autostartSetEnabled = (enabled: boolean) =>
+  invoke<void>("autostart_set_enabled", { enabled });

@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { shell } from "@cr24/api";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
@@ -357,7 +357,7 @@ export default function ArticleList({ onToast }: Props) {
             icon: "globe",
             label: t("articleList.menuOpenInBrowser"),
             shortcut: modCombo("O"),
-            onClick: () => openUrl(a.url!).catch(() => {}),
+            onClick: () => shell.open(a.url!).catch(() => {}),
           },
         ] as MenuEntry[])
       : []),
@@ -451,7 +451,7 @@ export default function ArticleList({ onToast }: Props) {
 
   return (
     <div className="list" role="region" aria-labelledby="article-list-title">
-      <div className="list-header" {...(isMac && { "data-tauri-drag-region": true })}>
+      <div className="list-header" {...(isMac && { "data-drag-region": true })}>
         <h1 className="list-title" id="article-list-title">
           {/* Smart views re-translate live; feed/folder/tag keep their own title. */}
           {query.kind === "feed" ||

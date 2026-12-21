@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@cr24/api";
 
 /** Choose a destination in Rust and save UTF-8 text. Cancellation is not success. */
 export function saveTextFile(

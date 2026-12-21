@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { appWindow, listen, shell } from "@cr24/api";
 import * as api from "./api";
 import { useUi, READER_FONTS, resolveMode, systemPrefersDark } from "./store";
 import type { Palette, ResolvedMode } from "./store";
@@ -133,22 +129,15 @@ export default function App() {
     root.style.setProperty("--accent", a.accent);
     root.style.setProperty("--accent-soft", a.soft);
     root.style.setProperty("--accent-ink", a.ink);
-    // Keep the native window backing on the themed reader colour. The webview is
-    // non-opaque on macOS (see backing.rs), so a live resize exposes the NSWindow
-    // background in the strip the webview hasn't repainted yet — use --reader so
-    // that strip blends with the reader pane it sits next to. (On Win/Linux the
-    // webview is opaque, so setBackgroundColor here mainly covers their own
-    // resize/overscroll; harmless on macOS where it's the NSWindow colour.)
+    // Keep the native window backing and Blink color-scheme in sync with the
+    // resolved appearance so live resize and system-styled elements match.
     const backing = BACKING[palette][effectiveMode];
-    getCurrentWindow().setBackgroundColor(backing).catch(() => {});
-    getCurrentWebview().setBackgroundColor(backing).catch(() => {});
-    // macOS only: the calls above can't reach `underPageBackgroundColor`, the
-    // overscroll/resize *gutter* that otherwise stays stuck on the light config
-    // colour and flashes white at a fast-resize edge. set_native_backing pins it
-    // (plus drawsBackground + NSWindow) in one shot; a no-op off macOS.
     const [r, g, b] = hexRgb(backing);
-    invoke("set_native_backing", { r, g, b }).catch(() => {});
-  }, [palette, effectiveMode, density]);
+    appWindow.setBackgroundColor(r, g, b).catch(() => {});
+    appWindow
+      .setColorScheme(mode === "system" ? "system" : effectiveMode)
+      .catch(() => {});
+  }, [palette, mode, effectiveMode, density]);
 
   // ── dismiss the boot splash once the app shell has mounted ──
   useEffect(() => {
@@ -243,28 +232,22 @@ export default function App() {
 
   // ── background refresh events from the Rust scheduler ──
   useEffect(() => {
-    const un = listen("feeds-updated", () => {
+    return listen("feeds-updated", () => {
       qc.invalidateQueries({ queryKey: ["feeds"] });
       qc.invalidateQueries({ queryKey: ["counts"] });
       qc.invalidateQueries({ queryKey: ["articles"] });
     });
-    return () => {
-      un.then((f) => f());
-    };
   }, [qc]);
 
   // ── "Settings…" from the menu-bar tray ──
   useEffect(() => {
-    const un = listen("tray-open-settings", () => setSettings({ open: true }));
-    return () => {
-      un.then((f) => f());
-    };
+    return listen("tray-open-settings", () => setSettings({ open: true }));
   }, []);
 
   // ── papr://subscribe deep links from the browser extension (F6) ──
   useEffect(() => {
-    const un = listen<string>("deep-link-subscribe", (e) => {
-      setAddFeedUrl(e.payload);
+    const unlisten = listen<string>("deep-link-subscribe", (url) => {
+      setAddFeedUrl(url);
       setAddFeed(true);
     });
     // A cold-start link arrives during the backend's `setup()` — before this
@@ -280,9 +263,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-    return () => {
-      un.then((f) => f());
-    };
+    return unlisten;
   }, []);
 
   // ── Auto-update: one quiet check shortly after launch ──
@@ -462,7 +443,7 @@ export default function App() {
         case "j": e.preventDefault(); go(idx < 0 ? 0 : 1); break;
         case "k": e.preventDefault(); go(-1); break;
         case "o":
-          if (sel?.url) { e.preventDefault(); openUrl(sel.url).catch(() => {}); }
+          if (sel?.url) { e.preventDefault(); shell.open(sel.url).catch(() => {}); }
           break;
         case "s":
           if (sel) {
