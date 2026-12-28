@@ -218,8 +218,8 @@ const PREF_KEYS: (keyof Prefs)[] = [
 /** Mirror the active palette + mode into the backend settings table so the Rust
  *  side can paint the native window in the matching colour *before* the webview
  *  loads on the next launch — without this, a dark user sees a brief light flash
- *  at window-create time (the `tauri.conf.json` background is a fixed light
- *  colour the backend has no other way to override). Mirrors the way `i18n.ts`
+ *  at window-create time (the backend has no other way to know the
+ *  page's theme then). Mirrors the way `i18n.ts`
  *  persists the language for backend-localised text. */
 function mirrorAppearance(palette: Palette, mode: Mode): void {
   api.setSetting("palette", palette).catch(() => {});

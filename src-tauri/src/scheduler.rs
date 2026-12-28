@@ -56,13 +56,13 @@ pub async fn refresh_all(
     }
 
     let total_new = summary.new_articles;
-    let _ = app.emit_all("feeds-updated", &total_new);
+    let _ = app.emit("feeds-updated", &total_new);
 
     notify::notify_new_articles(app, total_new).await;
 
     match sync::run_if_connected(&state.db, &client).await {
         Ok(true) => {
-            let _ = app.emit_all("feeds-updated", &0);
+            let _ = app.emit("feeds-updated", &0);
         }
         Ok(false) => {}
         Err(e) => log::warn!("sync failed: {e}"),

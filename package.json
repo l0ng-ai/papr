@@ -10,7 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@cr24/api": "https://github.com/l0ng-ai/cr24.git#path:packages/api",
+    "@cr24/api": "git+https://github.com/l0ng-ai/cr24.git#path:packages/api",
     "@fontsource-variable/inter-tight": "^5.2.7",
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
     "@fontsource-variable/newsreader": "^5.2.10",

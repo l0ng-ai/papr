@@ -55,13 +55,6 @@ const BACKING: Record<Palette, Record<ResolvedMode, string>> = {
   contrast: { light: "#FFFFFF", dark: "#000000" },
 };
 
-// "#RRGGBB" → [r, g, b]. Used to hand the native backing colour to the
-// set_native_backing command, which paints macOS surfaces the JS setters miss.
-function hexRgb(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
-  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
-}
-
 export default function App() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -131,9 +124,7 @@ export default function App() {
     root.style.setProperty("--accent-ink", a.ink);
     // Keep the native window backing and Blink color-scheme in sync with the
     // resolved appearance so live resize and system-styled elements match.
-    const backing = BACKING[palette][effectiveMode];
-    const [r, g, b] = hexRgb(backing);
-    appWindow.setBackgroundColor(r, g, b).catch(() => {});
+    appWindow.setBackgroundColor(BACKING[palette][effectiveMode]).catch(() => {});
     appWindow
       .setColorScheme(mode === "system" ? "system" : effectiveMode)
       .catch(() => {});
@@ -443,7 +434,7 @@ export default function App() {
         case "j": e.preventDefault(); go(idx < 0 ? 0 : 1); break;
         case "k": e.preventDefault(); go(-1); break;
         case "o":
-          if (sel?.url) { e.preventDefault(); shell.open(sel.url).catch(() => {}); }
+          if (sel?.url) { e.preventDefault(); shell.openUrl(sel.url).catch(() => {}); }
           break;
         case "s":
           if (sel) {

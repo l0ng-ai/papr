@@ -4,7 +4,7 @@ use crate::db;
 use crate::db::setting_flag as flag;
 use crate::state::AppState;
 use chrono::{Local, Timelike};
-use cr24::AppHandle;
+use cr24::{AppHandle, Notification};
 
 /// Refresh the Dock badge to the unread count (or clear it when disabled).
 pub async fn update_badge(app: &AppHandle) {
@@ -43,7 +43,9 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
         return;
     }
     // Skip the notification when the window is already focused.
-    let focused = app.window("main").map(|w| w.is_focused()).unwrap_or(false);
+    let focused = app
+        .window("main")
+        .is_some_and(|w| w.is_focused().unwrap_or(false));
     if focused {
         return;
     }
@@ -68,5 +70,10 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
         (flag(&conn, "notify_sound", false), lang)
     };
 
-    app.show_notification_ex("Papr", "", &new_articles_body(&lang, count), sound);
+    let notification = Notification::new("Papr")
+        .body(new_articles_body(&lang, count))
+        .sound(sound);
+    if let Err(e) = app.show_notification(&notification) {
+        log::warn!("notification failed: {e}");
+    }
 }

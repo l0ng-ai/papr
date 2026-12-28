@@ -170,7 +170,7 @@ function makeLinkClickHandler(sourceUrl: string | null) {
       return;
     }
 
-    shell.open(link.href).catch(() => {});
+    shell.openUrl(link.href).catch(() => {});
   };
 }
 
@@ -921,7 +921,7 @@ export default function Reader({ onToast }: Props) {
             className="tb-btn"
             title={t("reader.tbOpenInBrowser")}
             aria-label={t("reader.tbOpenInBrowser")}
-            onClick={() => shell.open(a.url!).catch(() => {})}
+            onClick={() => shell.openUrl(a.url!).catch(() => {})}
           >
             <Icon name="open" size={16} />
           </button>
@@ -934,7 +934,7 @@ export default function Reader({ onToast }: Props) {
             <span className="reader-webview-url">{a.url}</span>
             <button
               className="reader-webview-open"
-              onClick={() => shell.open(a.url!).catch(() => {})}
+              onClick={() => shell.openUrl(a.url!).catch(() => {})}
             >
               {t("reader.tbOpenInBrowser")}
             </button>

@@ -380,6 +380,5 @@ export const configureAiProvider = (provider: string, model?: string, baseUrl?: 
 
 // ── app metadata & launch at login ──
 export const appVersion = () => invoke<string>("app_version");
-export const autostartIsEnabled = () => invoke<boolean>("autostart_is_enabled");
-export const autostartSetEnabled = (enabled: boolean) =>
-  invoke<void>("autostart_set_enabled", { enabled });
+/** Whether this build was made with an update key and can update itself. */
+export const updatesEnabled = () => invoke<boolean>("updates_enabled");

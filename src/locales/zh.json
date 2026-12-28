@@ -632,6 +632,7 @@
     "install": "更新并重启",
     "installing": "正在下载更新…",
     "upToDate": "已是最新版本",
+    "unsupported": "此版本不支持自动更新，请从 GitHub 下载新版本",
     "checking": "检查中…",
     "checkButton": "检查更新"
   }

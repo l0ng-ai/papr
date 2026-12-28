@@ -1,7 +1,8 @@
 // Resolves an error thrown by a backend command into a localised message.
 //
-// Supports both structured `{ code, detail }` errors and cr24's standard
-// `Error` rejections whose message comes from `AppError`'s `Display` format.
+// `AppError` reaches the page as an `Error` whose message is its `Display` text and
+// whose code is cr24's generic "error"; `resolveMessage` maps that text back to a
+// translation. Structured `{ code, detail }` errors are translated by their code.
 
 import i18n from "../i18n";
 
@@ -9,6 +10,9 @@ interface CodedError {
   code: string;
   detail?: string | null;
 }
+
+/** The code cr24 gives to errors that have none of their own. */
+const GENERIC_CODE = "error";
 
 const DISPLAY_PREFIXES: ReadonlyArray<readonly [string, string]> = [
   ["database error: ", "db"],
@@ -22,7 +26,8 @@ function isCoded(e: unknown): e is CodedError {
   return (
     typeof e === "object" &&
     e !== null &&
-    typeof (e as { code?: unknown }).code === "string"
+    typeof (e as { code?: unknown }).code === "string" &&
+    (e as CodedError).code !== GENERIC_CODE
   );
 }
 
@@ -51,7 +56,9 @@ export function errorText(e: unknown): string {
     const detail = e.detail ?? "";
     const translated = translateCode(e.code, detail);
     if (translated) return translated;
-    return detail || i18n.t("error.unknown");
+    // Errors of cr24 plugins have codes of their own and a readable message.
+    const message = e instanceof Error ? e.message : "";
+    return detail || message || i18n.t("error.unknown");
   }
   if (typeof e === "string") return resolveMessage(e);
   if (e instanceof Error) return resolveMessage(e.message);

@@ -15,7 +15,7 @@ use crate::sanitize;
 use crate::scheduler;
 use crate::state::AppState;
 use crate::translate;
-use cr24::{AppHandle, Bytes, Channel, State};
+use cr24::{AppHandle, Bytes, Channel, FileDialog, State};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use url::Url;
@@ -25,83 +25,17 @@ fn app_state(app: &AppHandle) -> AppResult<State<AppState>> {
         .map_err(|e| AppError::other(e.to_string()))
 }
 
-// ─────────────────────────── app metadata & autostart ───────────────────────────
+// ─────────────────────────── app metadata ───────────────────────────
 
 #[cr24::command]
 pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-#[cfg(target_os = "macos")]
-fn launch_agent_path() -> AppResult<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| AppError::other("HOME directory not set"))?;
-    Ok(home
-        .join("Library")
-        .join("LaunchAgents")
-        .join("com.thomas.papr.plist"))
-}
-
+/// Whether this build can update itself, see `updates.rs`.
 #[cr24::command]
-pub async fn autostart_is_enabled() -> AppResult<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(launch_agent_path()?.exists())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(false)
-    }
-}
-
-#[cr24::command]
-pub async fn autostart_set_enabled(enabled: bool) -> AppResult<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let plist = launch_agent_path()?;
-        if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| AppError::other(format!("current_exe: {e}")))?;
-            if let Some(parent) = plist.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| AppError::other(format!("create LaunchAgents: {e}")))?;
-            }
-            let exe_escaped = exe
-                .to_string_lossy()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let content = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.thomas.papr</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{exe_escaped}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-"#
-            );
-            std::fs::write(&plist, content)
-                .map_err(|e| AppError::other(format!("write LaunchAgent: {e}")))?;
-        } else if plist.exists() {
-            std::fs::remove_file(&plist)
-                .map_err(|e| AppError::other(format!("remove LaunchAgent: {e}")))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = enabled;
-        Ok(())
-    }
+pub fn updates_enabled() -> bool {
+    crate::updates::PUBLIC_KEY.is_some()
 }
 
 // ─────────────────────────── folders ───────────────────────────
@@ -514,7 +448,7 @@ pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usi
         let conn = state.db.lock().await;
         db::mark_all_read(&conn, &query, db::is_freshrss_connected(&conn))?
     };
-    let _ = app.emit_all("feeds-updated", &0);
+    let _ = app.emit("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
 }
@@ -676,18 +610,18 @@ pub async fn save_image(
 ) -> AppResult<bool> {
     let http = app_state(&app)?.http();
     let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
-    let handle = cr24::dialog::AsyncFileDialog::new()
-        .add_filter(
+    let path = FileDialog::new()
+        .filter(
             "Image",
-            &["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"],
+            ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"],
         )
-        .set_file_name(image_filename(&url))
+        .file_name(image_filename(&url))
         .save_file()
         .await;
-    let Some(handle) = handle else {
+    let Some(path) = path else {
         return Ok(false);
     };
-    write_bytes(handle.path().to_path_buf(), bytes).await?;
+    write_bytes(path, bytes).await?;
     Ok(true)
 }
 
@@ -778,16 +712,15 @@ pub async fn save_text_file(
     filter_name: String,
     extensions: Vec<String>,
 ) -> AppResult<bool> {
-    let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
-    let Some(handle) = cr24::dialog::AsyncFileDialog::new()
-        .add_filter(filter_name, &extensions)
-        .set_file_name(default_name)
+    let Some(path) = FileDialog::new()
+        .filter(filter_name, extensions)
+        .file_name(default_name)
         .save_file()
         .await
     else {
         return Ok(false);
     };
-    write_bytes(handle.path().to_path_buf(), content.into_bytes()).await?;
+    write_bytes(path, content.into_bytes()).await?;
     Ok(true)
 }
 
@@ -1305,7 +1238,7 @@ pub async fn cleanup_articles(app: AppHandle, days: i64) -> AppResult<usize> {
         let conn = state.db.lock().await;
         db::cleanup_old_articles(&conn, days)?
     };
-    let _ = app.emit_all("feeds-updated", &0);
+    let _ = app.emit("feeds-updated", &0);
     Ok(n)
 }
 
@@ -1331,7 +1264,7 @@ pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
         let conn = state.db.lock().await;
         db::clear_all_data(&conn)?;
     }
-    let _ = app.emit_all("feeds-updated", &0);
+    let _ = app.emit("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(())
 }
@@ -1405,7 +1338,7 @@ pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
         let state = app_state(&app)?;
         crate::sync::sync_now(&state.db, &state.http()).await?
     };
-    let _ = app.emit_all("feeds-updated", &0);
+    let _ = app.emit("feeds-updated", &0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
 }

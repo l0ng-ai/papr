@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@cr24/api':
-        specifier: https://github.com/l0ng-ai/cr24.git#path:packages/api
-        version: git+https://github.com/l0ng-ai/cr24.git#45b5d3afea1e6f7056479e7e6d9f41e8e4863f35&path:packages/api
+        specifier: git+https://github.com/l0ng-ai/cr24.git#path:packages/api
+        version: git+https://github.com/l0ng-ai/cr24.git#d49fc57672d7bd9743714a64e4d732dc1bff576b&path:packages/api
       '@fontsource-variable/inter-tight':
         specifier: ^5.2.7
         version: 5.2.7
@@ -156,8 +156,8 @@ packages:
     resolution: {integrity: sha512-LwdZHpScM4Qz8Xw2iKSzS+cfglZzJGvofQICy7W7v4caru4EaAmyUuO6BGrbyQ2mYV11W0U8j5mBhd14dd3B0A==}
     engines: {node: '>=6.9.0'}
 
-  '@cr24/api@git+https://github.com/l0ng-ai/cr24.git#45b5d3afea1e6f7056479e7e6d9f41e8e4863f35&path:packages/api':
-    resolution: {commit: 45b5d3afea1e6f7056479e7e6d9f41e8e4863f35, path: packages/api, repo: https://github.com/l0ng-ai/cr24.git, type: git}
+  '@cr24/api@git+https://github.com/l0ng-ai/cr24.git#d49fc57672d7bd9743714a64e4d732dc1bff576b&path:packages/api':
+    resolution: {commit: d49fc57672d7bd9743714a64e4d732dc1bff576b, path: packages/api, repo: https://github.com/l0ng-ai/cr24.git, type: git}
     version: 0.1.0
 
   '@esbuild/aix-ppc64@0.27.7':
@@ -1038,7 +1038,7 @@ snapshots:
       '@babel/helper-string-parser': 7.27.1
       '@babel/helper-validator-identifier': 7.28.5
 
-  '@cr24/api@git+https://github.com/l0ng-ai/cr24.git#45b5d3afea1e6f7056479e7e6d9f41e8e4863f35&path:packages/api': {}
+  '@cr24/api@git+https://github.com/l0ng-ai/cr24.git#d49fc57672d7bd9743714a64e4d732dc1bff576b&path:packages/api': {}
 
   '@esbuild/aix-ppc64@0.27.7':
     optional: true

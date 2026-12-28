@@ -13,16 +13,26 @@ mod scheduler;
 mod state;
 mod translate;
 mod tray;
+mod updates;
 
-use cr24::dialog::{MessageButtons, MessageDialog, MessageLevel};
-use cr24::menu::{Menu, MenuEvent, PredefinedMenuItem, Submenu};
-use cr24::{App, AppHandle, ColorScheme, WindowConfig, WindowStatePlugin};
+use cr24::{
+    App, AppHandle, ColorScheme, MenuItem, MenuRole, MessageDialog, MessageKind, SubmenuRole,
+    WindowConfig, WindowStatePlugin,
+};
+use cr24_plugin_autostart::{Autostart, AutostartPlugin};
+use cr24_plugin_deep_link::DeepLinkPlugin;
 use ingestion::discovery::{self, DeepLink};
 use state::AppState;
 use std::fs;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const APP_ID: &str = "com.thomas.papr";
+/// Development builds must not hand their launch over to an installed Papr.
+const INSTANCE_ID: &str = if cfg!(debug_assertions) {
+    "com.thomas.papr.dev"
+} else {
+    APP_ID
+};
 const READ_POOL_SIZE: usize = 4;
 
 static ASSETS: cr24::EmbeddedAssets = cr24::embed_assets!("../dist");
@@ -31,52 +41,87 @@ static ASSETS: cr24::EmbeddedAssets = cr24::embed_assets!("../dist");
 fn handle_deep_links(app: &AppHandle, urls: &[String]) {
     for raw in urls {
         if let Some(DeepLink::Subscribe { url }) = discovery::parse_deep_link(raw) {
-            if let Some(window) = app.window("main") {
-                window.show();
-                window.unminimize();
-                window.focus();
-            }
+            tray::show_window(app);
             if let Ok(state) = app.state::<AppState>() {
                 state.set_pending_deep_link(url.clone());
             }
-            let _ = app.emit_all("deep-link-subscribe", &url);
+            let _ = app.emit("deep-link-subscribe", &url);
         }
     }
 }
 
 /// Build the standard native application menu bar (so Cmd+C/V/A/Z/Q/H/M work).
-fn build_app_menu() -> Menu {
-    let menu = Menu::new();
-
-    #[cfg(target_os = "macos")]
-    {
-        let app_sub = Submenu::new("Papr", true);
-        let _ = app_sub.append(&PredefinedMenuItem::about(Some("About Papr"), None));
-        let _ = app_sub.append(&PredefinedMenuItem::separator());
-        let _ = app_sub.append(&PredefinedMenuItem::hide(None));
-        let _ = app_sub.append(&PredefinedMenuItem::hide_others(None));
-        let _ = app_sub.append(&PredefinedMenuItem::show_all(None));
-        let _ = app_sub.append(&PredefinedMenuItem::separator());
-        let _ = app_sub.append(&PredefinedMenuItem::quit(Some("Quit Papr")));
-        let _ = menu.append(&app_sub);
+fn build_app_menu() -> Vec<MenuItem> {
+    let labelled = |role, label: &str| MenuItem::Role {
+        role,
+        label: Some(label.into()),
+    };
+    let mut menu = Vec::new();
+    if cfg!(target_os = "macos") {
+        menu.push(MenuItem::submenu(
+            "Papr",
+            vec![
+                labelled(MenuRole::About, "About Papr"),
+                MenuItem::Separator,
+                MenuItem::role(MenuRole::Services),
+                MenuItem::Separator,
+                MenuItem::role(MenuRole::Hide),
+                MenuItem::role(MenuRole::HideOthers),
+                MenuItem::role(MenuRole::ShowAll),
+                MenuItem::Separator,
+                labelled(MenuRole::Quit, "Quit Papr"),
+            ],
+        ));
     }
-
-    let edit_sub = Submenu::new("Edit", true);
-    let _ = edit_sub.append(&PredefinedMenuItem::undo(None));
-    let _ = edit_sub.append(&PredefinedMenuItem::redo(None));
-    let _ = edit_sub.append(&PredefinedMenuItem::separator());
-    let _ = edit_sub.append(&PredefinedMenuItem::cut(None));
-    let _ = edit_sub.append(&PredefinedMenuItem::copy(None));
-    let _ = edit_sub.append(&PredefinedMenuItem::paste(None));
-    let _ = edit_sub.append(&PredefinedMenuItem::select_all(None));
-    let _ = menu.append(&edit_sub);
-
-    let win_sub = Submenu::new("Window", true);
-    let _ = win_sub.append(&PredefinedMenuItem::minimize(None));
-    let _ = win_sub.append(&PredefinedMenuItem::close_window(None));
-    let _ = menu.append(&win_sub);
-
+    menu.push(MenuItem::submenu(
+        "Edit",
+        vec![
+            MenuItem::role(MenuRole::Undo),
+            MenuItem::role(MenuRole::Redo),
+            MenuItem::Separator,
+            MenuItem::role(MenuRole::Cut),
+            MenuItem::role(MenuRole::Copy),
+            MenuItem::role(MenuRole::Paste),
+            MenuItem::role(MenuRole::SelectAll),
+        ],
+    ));
+    menu.push(MenuItem::Submenu {
+        label: "Window".into(),
+        enabled: true,
+        checked: false,
+        role: Some(SubmenuRole::Window),
+        items: vec![
+            MenuItem::role(MenuRole::Minimize),
+            MenuItem::role(MenuRole::CloseWindow),
+        ],
+    });
     menu
+}
+
+/// Tell the user why Papr cannot start, then end with a failure status.
+fn fail_to_start(message: String) -> ! {
+    log::error!("{message}");
+    let shown = App::builder()
+        .identifier(APP_ID)
+        .ephemeral()
+        .create_default_window(false)
+        .exit_on_all_windows_closed(false)
+        .setup(move |app| {
+            let handle = app.clone();
+            app.spawn(async move {
+                MessageDialog::new(message)
+                    .title("Papr — Unable to start")
+                    .kind(MessageKind::Error)
+                    .show()
+                    .await;
+                handle.exit();
+            });
+        })
+        .run();
+    if let Err(e) = shown {
+        eprintln!("cannot show the startup error: {e}");
+    }
+    std::process::exit(1);
 }
 
 /// Compute the initial `(r, g, b)` backing color and Blink `ColorScheme` from
@@ -118,6 +163,29 @@ fn resolve_initial_appearance(
     (rgb, scheme)
 }
 
+/// Versions up to 0.16 registered the login item under the product name. Replace it,
+/// or turning the setting off would leave the old one behind.
+#[cfg(target_os = "macos")]
+fn adopt_old_login_item(app: &AppHandle) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let old = std::path::Path::new(&home).join("Library/LaunchAgents/Papr.plist");
+    if !old.exists() {
+        return;
+    }
+    let Ok(autostart) = app.state::<Arc<Autostart>>() else {
+        return;
+    };
+    let replaced = autostart
+        .enable()
+        .map_err(|e| e.to_string())
+        .and_then(|()| fs::remove_file(&old).map_err(|e| e.to_string()));
+    if let Err(e) = replaced {
+        log::warn!("cannot replace the old login item: {e}");
+    }
+}
+
 pub fn run() {
     // ── Database & data directory ────────────────────────────────────
     let data_dir = cr24::paths::data_dir(APP_ID).unwrap_or_else(|| {
@@ -135,17 +203,9 @@ pub fn run() {
 
     let (conn, readers, db_path) = match opened {
         Ok(connections) => connections,
-        Err(error) => {
-            MessageDialog::new()
-                .set_level(MessageLevel::Error)
-                .set_title("Papr — Unable to start")
-                .set_description(format!(
-                    "Papr could not open its database. Your data has not been reset. If you used a newer build, install a compatible version.\n\n{error}"
-                ))
-                .set_buttons(MessageButtons::Ok)
-                .show();
-            std::process::exit(1);
-        }
+        Err(error) => fail_to_start(format!(
+            "Papr could not open its database. Your data has not been reset. If you used a newer build, install a compatible version.\n\n{error}"
+        )),
     };
 
     let http = ingestion::fetch::build_client_from_settings(&conn);
@@ -168,8 +228,6 @@ pub fn run() {
     );
 
     let app_state = AppState::new(conn, readers, http);
-    let handle_slot: Arc<OnceLock<AppHandle>> = Arc::new(OnceLock::new());
-    let close_handle_slot = handle_slot.clone();
 
     let main_window = WindowConfig::new("main")
         .title("Papr")
@@ -187,33 +245,25 @@ pub fn run() {
         .user_data_dir(data_dir.join("webdata"))
         .state(app_state)
         .menu(build_app_menu())
-        .tray(move || tray::create_icon(&lang, unread, latest_fetch.as_deref()))
-        .exit_on_all_windows_closed(false)
-        .on_open_urls(|app, urls| handle_deep_links(&app, &urls))
-        .on_reopen(|app| {
-            if let Some(w) = app.window("main") {
-                w.show();
-                w.unminimize();
-                w.focus();
-            }
-        })
-        .on_close_requested(move |label| {
-            #[cfg(target_os = "macos")]
-            if label == "main" {
-                if let Some(app) = close_handle_slot.get() {
-                    if let Some(w) = app.window("main") {
-                        w.hide();
-                        return false;
-                    }
+        .on_menu_event(|app, id| tray::handle_event(&app, id))
+        // On macOS the close button only hides the window; elsewhere it quits.
+        .exit_on_all_windows_closed(!cfg!(target_os = "macos"))
+        .on_close_requested(|app, label| {
+            if cfg!(target_os = "macos") && label == "main" {
+                if let Some(window) = app.window(label) {
+                    return window.hide().is_err();
                 }
             }
-            let _ = label;
             true
         })
+        .on_reopen(|app| tray::show_window(&app))
+        // Windows and Linux start another process for a `papr://` link.
+        .single_instance(INSTANCE_ID, |app, _launch| tray::show_window(&app))
+        .plugin(DeepLinkPlugin::new(["papr"]).on_open(|app, urls| handle_deep_links(&app, urls)))
+        .plugin(AutostartPlugin::new())
         .commands(cr24::commands![
             commands::app_version,
-            commands::autostart_is_enabled,
-            commands::autostart_set_enabled,
+            commands::updates_enabled,
             commands::list_folders,
             commands::create_folder,
             commands::rename_folder,
@@ -291,15 +341,12 @@ pub fn run() {
             page_view::close_page_view,
         ])
         .window(main_window)
-        .plugin(WindowStatePlugin::for_identifier(APP_ID))
+        .plugin(WindowStatePlugin::new())
         .setup(move |app| {
-            let _ = handle_slot.set(app.clone());
-
-            // Wire native tray menu clicks.
-            let menu_handle = app.clone();
-            MenuEvent::set_event_handler(Some(move |event| {
-                tray::handle_event(&menu_handle, event);
-            }));
+            #[cfg(target_os = "macos")]
+            if !cfg!(debug_assertions) {
+                adopt_old_login_item(&app);
+            }
 
             // Start the background refresh scheduler.
             scheduler::spawn_scheduler(app.clone());
@@ -337,10 +384,12 @@ pub fn run() {
             });
         });
 
-    if let Ok(port_str) = std::env::var("CR24_DEVTOOLS_PORT") {
-        if let Ok(port) = port_str.parse::<u16>() {
-            builder = builder.devtools_port(port);
-        }
+    match tray::describe(&lang, unread, latest_fetch.as_deref()) {
+        Ok(tray) => builder = builder.tray(tray),
+        Err(e) => log::warn!("no tray icon: {e}"),
+    }
+    if let Some(updater) = updates::plugin() {
+        builder = builder.plugin(updater);
     }
 
     builder.run().expect("error while running Papr");

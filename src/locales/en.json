@@ -632,6 +632,7 @@
     "install": "Update & restart",
     "installing": "Downloading update…",
     "upToDate": "You're on the latest version",
+    "unsupported": "This build can't update itself — get new versions from GitHub",
     "checking": "Checking…",
     "checkButton": "Check for updates"
   }

@@ -7,7 +7,7 @@
 //! Security: child views in cr24 never receive `window.__cr24`, so remote
 //! pages cannot reach the Rust backend.
 
-use cr24::{AppHandle, ChildViewConfig};
+use cr24::{AppError, AppHandle, ChildViewConfig, ChildViewHandle};
 
 /// Label of the single, reused original-page child webview.
 const LABEL: &str = "page-view";
@@ -29,6 +29,18 @@ fn to_dip_bounds(x: f64, y: f64, width: f64, height: f64) -> (i32, i32, u32, u32
     )
 }
 
+fn page_view(app: &AppHandle) -> Option<ChildViewHandle> {
+    app.window("main")?.child_view(LABEL)
+}
+
+/// The view can be closed between looking it up and using it; that is not a failure.
+fn ignore_closed(result: Result<(), AppError>) -> Result<(), String> {
+    match result {
+        Ok(()) | Err(AppError::ChildViewNotFound { .. }) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Show the original page at `url` over the given reading-area rectangle.
 /// Reuses the existing child webview when already open (just navigate + move),
 /// so switching articles doesn't flash a teardown/rebuild.
@@ -44,9 +56,12 @@ pub async fn open_page_view(
     let parsed = parse_url(&url)?;
     let (x, y, width, height) = to_dip_bounds(x, y, width, height);
     let window = app.window("main").ok_or("main window not found")?;
-    window.add_child_view(
-        ChildViewConfig::new(LABEL, parsed.as_str()).bounds(x, y, width, height),
-    );
+    window
+        .open_child_view(
+            ChildViewConfig::new(LABEL, parsed.as_str()).bounds(x, y, width, height),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -60,27 +75,27 @@ pub async fn set_page_view_bounds(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    if let Some(window) = app.window("main") {
-        let (x, y, width, height) = to_dip_bounds(x, y, width, height);
-        window.set_child_view_bounds(LABEL, x, y, width, height);
-    }
-    Ok(())
+    let Some(view) = page_view(&app) else {
+        return Ok(());
+    };
+    let (x, y, width, height) = to_dip_bounds(x, y, width, height);
+    ignore_closed(view.set_bounds(x, y, width, height))
 }
 
 /// Show or hide the open page view without tearing it down.
 #[cr24::command]
 pub async fn set_page_view_visible(app: AppHandle, visible: bool) -> Result<(), String> {
-    if let Some(window) = app.window("main") {
-        window.set_child_view_visible(LABEL, visible);
-    }
-    Ok(())
+    let Some(view) = page_view(&app) else {
+        return Ok(());
+    };
+    ignore_closed(if visible { view.show() } else { view.hide() })
 }
 
 /// Tear down the page view (left web mode, switched away, reader unmounted).
 #[cr24::command]
 pub async fn close_page_view(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.window("main") {
-        window.close_child_view(LABEL);
+    match page_view(&app) {
+        Some(view) => ignore_closed(view.close()),
+        None => Ok(()),
     }
-    Ok(())
 }

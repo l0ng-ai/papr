@@ -9,6 +9,7 @@ import { LANGUAGES, setLanguage, type Language } from "../i18n";
 import { feedHost } from "../lib/feedMeta";
 import { modKey, modCombo } from "../lib/platform";
 import { reportError } from "../toast";
+import { autostart } from "@cr24/api";
 import { checkForUpdates } from "../lib/updater";
 import { saveTextFile } from "../lib/save";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -41,10 +42,10 @@ const SECTIONS: { id: string; labelKey: string; icon: IconName }[] = [
   { id: "about", labelKey: "settings.nav.about", icon: "sparkle" },
 ];
 
-/** The app version read from the Tauri bundle config at runtime, cached so the
+/** The app version read from the backend at runtime, cached so the
  *  one IPC round-trip is shared between the sidebar footer and the About pane.
  *  Sourcing it live keeps the displayed version from drifting out of sync with
- *  `tauri.conf.json` the way a hardcoded string does on every release bump. */
+ *  the Cargo version the way a hardcoded string does on every release bump. */
 let versionPromise: Promise<string> | null = null;
 function useAppVersion(): string {
   const [version, setVersion] = useState("");
@@ -395,11 +396,11 @@ function LaunchAtLogin() {
   const { t } = useTranslation();
   const [on, setOn] = useState(false);
   useEffect(() => {
-    api.autostartIsEnabled().then(setOn).catch(() => {});
+    autostart.isEnabled().then(setOn).catch(() => {});
   }, []);
   const change = async (v: boolean) => {
     try {
-      await api.autostartSetEnabled(v);
+      await (v ? autostart.enable() : autostart.disable());
       setOn(v);
     } catch (e) {
       reportError(e);

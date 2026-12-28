@@ -357,7 +357,7 @@ export default function ArticleList({ onToast }: Props) {
             icon: "globe",
             label: t("articleList.menuOpenInBrowser"),
             shortcut: modCombo("O"),
-            onClick: () => shell.open(a.url!).catch(() => {}),
+            onClick: () => shell.openUrl(a.url!).catch(() => {}),
           },
         ] as MenuEntry[])
       : []),
