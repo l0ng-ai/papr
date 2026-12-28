@@ -632,6 +632,7 @@
     "install": "更新して再起動",
     "installing": "アップデートをダウンロード中…",
     "upToDate": "最新バージョンです",
+    "unsupported": "このビルドは自動更新に対応していません。GitHub から新しいバージョンを入手してください",
     "checking": "確認中…",
     "checkButton": "アップデートを確認"
   }

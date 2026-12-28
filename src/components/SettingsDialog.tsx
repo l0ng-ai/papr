@@ -1,8 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cloneElement, isValidElement, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { getVersion } from "@tauri-apps/api/app";
-import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import * as api from "../api";
 import { useUi, READER_BOUNDS, type OpenMode } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
@@ -11,6 +9,7 @@ import { LANGUAGES, setLanguage, type Language } from "../i18n";
 import { feedHost } from "../lib/feedMeta";
 import { modKey, modCombo } from "../lib/platform";
 import { reportError } from "../toast";
+import { autostart } from "@cr24/api";
 import { checkForUpdates } from "../lib/updater";
 import { saveTextFile } from "../lib/save";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -43,15 +42,15 @@ const SECTIONS: { id: string; labelKey: string; icon: IconName }[] = [
   { id: "about", labelKey: "settings.nav.about", icon: "sparkle" },
 ];
 
-/** The app version read from the Tauri bundle config at runtime, cached so the
+/** The app version read from the backend at runtime, cached so the
  *  one IPC round-trip is shared between the sidebar footer and the About pane.
  *  Sourcing it live keeps the displayed version from drifting out of sync with
- *  `tauri.conf.json` the way a hardcoded string does on every release bump. */
+ *  the Cargo version the way a hardcoded string does on every release bump. */
 let versionPromise: Promise<string> | null = null;
 function useAppVersion(): string {
   const [version, setVersion] = useState("");
   useEffect(() => {
-    versionPromise ??= getVersion().catch(() => "");
+    versionPromise ??= api.appVersion().catch(() => "");
     let live = true;
     versionPromise.then((v) => {
       if (live) setVersion(v);
@@ -392,17 +391,16 @@ function formatBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** Open-at-login toggle, backed by the OS via the autostart plugin. */
+/** Open-at-login toggle, backed by the OS launch agent. */
 function LaunchAtLogin() {
   const { t } = useTranslation();
   const [on, setOn] = useState(false);
   useEffect(() => {
-    isEnabled().then(setOn).catch(() => {});
+    autostart.isEnabled().then(setOn).catch(() => {});
   }, []);
   const change = async (v: boolean) => {
     try {
-      if (v) await enable();
-      else await disable();
+      await (v ? autostart.enable() : autostart.disable());
       setOn(v);
     } catch (e) {
       reportError(e);

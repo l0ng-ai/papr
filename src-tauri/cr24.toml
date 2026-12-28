@@ -1,0 +1,25 @@
+[app]
+name = "Papr"
+identifier = "com.thomas.papr"
+version = "0.16.1"
+icon = "icons/icon.png"
+
+[dev]
+before_dev_command = "pnpm --dir .. dev"
+url = "http://localhost:1430"
+
+[build]
+before_build_command = "pnpm --dir .. build"
+binary = "target/release/papr-desktop"
+
+[bundle]
+url_schemes = ["papr"]
+
+[bundle.macos]
+info_plist = "macos/Info.plist"
+
+[bundle.windows]
+icon = "icons/icon.ico"
+
+[bundle.linux]
+categories = ["News", "Network"]

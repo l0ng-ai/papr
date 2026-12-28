@@ -536,7 +536,7 @@ export default function Sidebar({
 
   return (
     <div className="sidebar" role="navigation">
-      {isMac && <div className="titlebar" data-tauri-drag-region />}
+      {isMac && <div className="titlebar" data-drag-region="" />}
 
       {isMac && (
         <div className="sb-brand">

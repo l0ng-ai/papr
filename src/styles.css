@@ -309,7 +309,7 @@ html, body, #root { height: 100%; margin: 0; }
    of the seam is) so the seam blends. It MUST be hex, not the oklch `--reader`
    var: this is the root viewport background, and a root-propagated oklch
    background flashes white on resize (see the dark `--resize-backing` note).
-   (The white half of the resize flash is fixed natively — see backing.rs; this
+   (The native half is the window background color set in lib.rs and App.tsx; this
    is the web-layer half.) Stays a theme var so light/dark both track. */
 html { background: var(--resize-backing); }
 body {
@@ -336,8 +336,8 @@ button { font-family: inherit; }
      actually changed width, so content catches up to the frame faster and the
      dark "lag band" at the resized edge is shorter. Safe here: these are all
      `overflow-y: auto` scroll containers that already clip, and floating menus
-     /dialogs are portaled to <body>, outside them. (The white-flash half of the
-     resize artifact is fixed natively — see backing.rs.) */
+     /dialogs are portaled to <body>, outside them. (The native window
+     background color covers the rest of the resize artifact.) */
   contain: layout paint;
 }
 
@@ -361,7 +361,7 @@ button { font-family: inherit; }
   );
   color: var(--ink);
   display: grid;
-  grid-template-columns: var(--col-sidebar) var(--col-list) 1fr;
+  grid-template-columns: var(--col-sidebar) var(--col-list) minmax(0, 1fr);
   overflow: hidden;
   position: relative;
   transition: background .35s ease, color .25s ease;
@@ -448,7 +448,7 @@ button { font-family: inherit; }
   min-height: 0;
 }
 /* On macOS the sidebar reserves a 38px strip at the top so the brand row
-   clears the overlay traffic lights (configured in tauri.conf.json). On
+   clears the overlay traffic lights (configured in src-tauri/src/lib.rs). On
    Windows/Linux the native title bar already sits above the webview, so a
    thin breathing strip is enough — without it the search bar would sit
    flush against the window chrome. */
@@ -888,6 +888,7 @@ button { font-family: inherit; }
   background: var(--reader);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   position: relative;
 }
@@ -937,11 +938,13 @@ button { font-family: inherit; }
   flex: 1;
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
 }
 .reader-webview-bar {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 10px;
   padding: 7px 18px;
   font-size: 12px;
@@ -2043,10 +2046,16 @@ button { font-family: inherit; }
 
 /* ═══════════ Backend integration additions ═══════════ */
 
-/* drag regions for the frameless Tauri window — dragging is driven by the
-   `data-tauri-drag-region` attribute on the panel headers, gated by the
-   `core:window:allow-start-dragging` capability. */
+/* drag regions for the macOS overlay titlebar — driven natively by Blink's
+   DraggableRegionsChanged via `-webkit-app-region: drag`. */
 .titlebar { pointer-events: auto; }
+[data-drag-region] { -webkit-app-region: drag; }
+[data-drag-region] button,
+[data-drag-region] a,
+[data-drag-region] input,
+[data-drag-region] select,
+[data-drag-region] textarea,
+[data-drag-region] [role="button"] { -webkit-app-region: no-drag; }
 
 /* refresh / AI spinner */
 @keyframes spin { to { transform: rotate(360deg); } }

@@ -1,5 +1,5 @@
-//! Shared application state, registered via `Builder::manage` and injected into
-//! commands as `tauri::State<AppState>`.
+//! Shared application state, registered via `AppBuilder::state` and injected into
+//! commands as `cr24::State<AppState>`.
 
 use reqwest::Client;
 use rusqlite::Connection;
